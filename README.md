@@ -12,25 +12,30 @@ A listener is always on: it answers your taps in seconds, publishes what you app
 worker does the slow parts (AI and tests). The Mac doesn't sleep while it is on power. Every project is installed once
 and saved as a Docker image, so later changes start from it.
 
-The pinned Telegram message shows progress without notifying you. If it says "Alive" more than 10 minutes ago, your Mac
-is asleep or something broke. When your Claude limit runs low, work keeps its place and continues after the reset.
+The pinned Telegram message shows progress without notifying you. If it says "Chalu hai" with a time more than 10
+minutes old, your Mac is asleep or something broke. When an AI limit runs low, work keeps its place and continues after
+the reset.
 
-Small fixes skip the "ask first" step unless the project wants an issue first.
+Anything bigger than a small fix is asked about on the issue first.
 
-## Commands in Telegram
+## In Telegram
 
 | Command | What it does |
 |---|---|
-| `/add owner/repo` | Start watching a repo |
-| `/remove owner/repo` | Stop working on a repo. An open PR is still looked after |
-| `/run owner/repo` | Look for new ideas in one repo, or just `/run` for all |
-| `/note owner/repo text` | Save a Discord message or hint |
-| `/discord owner/repo channel_id` | Read a channel in your own Discord server |
-| `/status`, `/log`, `/score` | What is going on, the last 15 steps, how well it is doing |
-| `/code N` | The full text and code of a change, only when you ask |
-| `/limits 60 80` | % of your Claude plan: nothing new above the first, pause above the second |
-| `/retry N`, `/drop N` | For a task that stopped |
-| `/stop`, `/resume` | Pause everything |
+| `/kaam` | What is going on, with buttons for each piece of work |
+| `/ideas` | Waiting ideas, or look for new ones |
+| `/repos` | Your repos: new ideas, or remove one |
+| `/roko`, `/chalu` | Stop everything, start again |
+
+To add a repo, send its GitHub link. Everything else is a button. The bot writes Hinglish on your phone and English on
+GitHub. It makes a sound only when you are needed, and none from 23:00 to 08:00 unless something is urgent.
+
+Each contribution has one card that updates itself. A card that needs you has "Samjhao", which explains the change in
+3 lines. A PR nobody answers gets you a reminder to send after 14 days, and stops blocking its repo after 30. A conflict
+with the main branch is solved by merging and tested again, never by a force-push.
+
+Older commands still work: `/code N`, `/score`, `/log`, `/limits 60 80`, `/note owner/repo text`,
+`/discord owner/repo channel_id`.
 
 ## On this Mac
 
@@ -39,6 +44,7 @@ Small fixes skip the "ask first" step unless the project wants an issue first.
 /usr/bin/python3 selftest.py box      # real Docker without AI, about a minute
 /usr/bin/python3 pilot.py install     # keep it running
 /usr/bin/python3 pilot.py uninstall   # stop running
+/usr/bin/python3 trials.py            # six small projects with a trap each, real AI (uses your limits)
 ```
 
 Needs Docker Desktop running, `gh` signed in, and `claude` signed in. Codex (inside the ChatGPT app, signed in) is

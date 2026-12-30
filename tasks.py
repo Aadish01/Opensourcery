@@ -3,16 +3,17 @@
 States: ask > waiting > queued > code > await_pr > live <> respond > await_reply, then merged/closed/dropped/failed.
 Anything public is an `action`. execute() only runs actions the owner tapped, with the exact content they saw.
 """
-import io, json, os, re, shutil, subprocess, tarfile, tempfile, time, traceback
+import calendar, io, json, os, re, shutil, subprocess, tarfile, tempfile, time, traceback
 
 from core import *
 from models import ai
 import core, models
 
 BUSY = "('code','await_pr','live','respond','await_reply')"          # at most one of these per repo
-LABELS = {"pr": ("Open PR", "Drop"), "comment": ("Post it", "Drop"), "reply": ("Send", "Ignore"),
-          "discord": ("I sent it", "Skip"), "start": ("Start coding", "Drop"), "lesson": ("Keep lesson", "Reject"),
-          "order": ("Use this order", "Keep as is")}
+LABELS = {"pr": ("PR kholo", "Chhodo"), "comment": ("Post karo", "Chhodo"), "reply": ("Bhejo", "Ignore"),
+          "discord": ("Bhej diya", "Skip"), "start": ("Code shuru karo", "Chhodo"), "lesson": ("Yaad rakho", "Nahi"),
+          "order": ("Yeh order lo", "Rehne do"), "nudge": ("Reminder bhejo", "Rehne do")}
+QUIET_DAYS, FREE_DAYS = 14, 30      # no answer on a PR: offer a reminder, then free the repo for the next idea
 NO_COAUTHOR = re.compile(r"^.*co-authored-by:.*$\n?", re.I | re.M)
 
 
@@ -36,7 +37,8 @@ def create(c, idea_row):
     """Called when an idea is approved."""
     idea = json.loads(idea_row["body"])
     policy = json.loads(c.execute("SELECT policy FROM repos WHERE name=?", (idea_row["repo"],)).fetchone()["policy"] or "{}")
-    state = "ask" if idea["ask_first"] or policy.get("issue_first") else "queued"
+    # Anything bigger than a small fix is asked for on the issue first.
+    state = "ask" if idea["ask_first"] or idea["size"] != "small" or policy.get("issue_first") else "queued"
     c.execute("INSERT OR IGNORE INTO tasks(idea,repo,state) VALUES(?,?,?)", (idea_row["id"], idea_row["repo"], state))
     c.commit()
 
@@ -55,17 +57,18 @@ def show_action(c, aid, note=""):
     a = c.execute("SELECT * FROM actions WHERE id=?", (aid,)).fetchone()
     yes, no = LABELS[a["kind"]]
     tag = f"{aid}:{a['hash']}"
+    first = [button(yes, "Y:" + tag), button(no, "N:" + tag)]
     if a["kind"] == "pr" and needs_words(load(c, a["task"]), json.loads(a["body"])):
-        return say(note + a["text"], [{"text": "Write description", "callback_data": "E:" + tag}, {"text": no, "callback_data": "N:" + tag}])
-    keys = [{"text": yes, "callback_data": "Y:" + tag}, {"text": no, "callback_data": "N:" + tag}]
-    if a["kind"] not in ("start", "order"):
-        keys.append({"text": "Edit", "callback_data": "E:" + tag})
-    say(note + a["text"], keys)
+        first[0] = button("Description likho", "E:" + tag)
+    second = [] if a["kind"] in ("start", "order") or first[0]["text"] == "Description likho" else [button("Badlo", "E:" + tag)]
+    if a["kind"] in ("pr", "reply") and kv(c, f"samjhao:{a['task']}"):
+        second.append(button("Samjhao", f"t:why:{a['task']}"))
+    say(note + a["text"], [first, second] if second else first)
 
 
 def rejected(c, a):
     """Owner said no. Nothing public happens."""
-    if a["kind"] in ("lesson", "order"):
+    if a["kind"] in ("lesson", "order", "nudge"):
         return
     t = load(c, a["task"])
     if a["kind"] in ("pr", "comment", "start"):
@@ -86,12 +89,14 @@ def edited(c, a, feedback):
     """Owner asked for a change: send the task back one step with their words."""
     if a["kind"] == "lesson":
         p = {**json.loads(a["body"]), "text": cut(feedback, 300)}
-        return offer(c, 0, "lesson", f"LESSON ({p['scope']})\n\n{p['text']}", **p)
+        return offer(c, 0, "lesson", f"SABAK ({p['scope']})\n\n{p['text']}", **p)
     t = load(c, a["task"])
     p = json.loads(a["body"])
+    if a["kind"] == "nudge":        # your words are the reminder
+        return offer(c, t["id"], "nudge", f"REMINDER - {t['pr_url']}\n\n{feedback}", text=feedback)
     if a["kind"] == "pr" and needs_words(t, p):
         text = a["text"].split("\n\n")[0]
-        return offer(c, t["id"], "pr", f"{text}\n\nYour description:\n{feedback}", **{**p, "body": feedback, "own_words": True})
+        return offer(c, t["id"], "pr", f"{text}\n\nAapki description:\n{feedback}", **{**p, "body": feedback, "own_words": True})
     event(c, t["repo"], "owner_edit", f"task {t['id']}", f"{a['kind']}: {feedback}")
     t["feedback"] = feedback
     if a["kind"] == "discord":
@@ -166,7 +171,7 @@ def docker(*args, check=True, timeout=900, data=None):
         return 124, f"timed out after {timeout} seconds"
     out = (p.stdout + p.stderr).decode(errors="replace")
     if check and p.returncode:
-        raise RuntimeError("Docker isn't running. Open Docker Desktop, then /retry." if "Cannot connect" in out
+        raise RuntimeError("Docker isn't running" if "Cannot connect" in out
                            else f"docker {args[0]}: {out[-300:]}")
     return p.returncode, out
 
@@ -243,6 +248,7 @@ def save_image(t, recipe, saves):
     if shutil.disk_usage(core.DATA).free < ROOM:
         return
     name = image_of(t["repo"])[0]
+    had, old = docker("image", "inspect", "-f", "{{.Id}}", name, check=False)
     code, out = docker("commit", "--change", "LABEL oss-pilot=1", box(t), name, check=False)
     if code:       # not fatal: the next start installs again
         print(f"couldn't save the image of {t['repo']}: {out[-500:]}", flush=True)
@@ -253,7 +259,8 @@ def save_image(t, recipe, saves):
     every = sorted((json.loads(f.read_text()) for f in (core.DATA / "images").glob("*.json")), key=lambda m: -m["used"])
     for m in every[KEEP:]:
         forget_image(m["repo"])
-    docker("image", "prune", "-f", "--filter", "label=oss-pilot=1", check=False)     # our own replaced images, nothing else
+    if not had and old.strip() != ident:
+        docker("image", "rm", old.strip(), check=False)     # the image this one replaced, nothing else
 
 
 QUIET = 90           # seconds without output and without CPU use before a run counts as stuck
@@ -479,6 +486,7 @@ def prepare_repo(c, name):
     try:
         checkout(c, t)
         prepare(c, t)
+        say(f"{name}: iske tests yahan chalte hain. Pehla badlav ab jaldi shuru hoga.")
     finally:
         cleanup(t)
 
@@ -487,7 +495,7 @@ def prepare_repo(c, name):
 DONE = obj(summary=S)
 BLOCKER = obj(kind={"enum": ["wrong", "unneeded", "rule"]}, line=S, command=S, why=S)
 REVIEW = obj(blockers={"type": "array", "items": BLOCKER}, doubts=LIST, pr_title=S, pr_body=S, commit_message=S, before=S,
-             after=S, commit_disclosure=S, pr_disclosure=S)
+             after=S, samjhao=S, commit_disclosure=S, pr_disclosure=S)
 MINUTES, MOST_USD = 45, 4        # one task stops here, with a card that says why
 TESTFILE = re.compile(r"(^|/)(tests?|__tests__|spec|testing)/|(^|/)test_[^/]*$|[._-](test|spec)\.[a-z]+$|_test\.(go|py|rs)$|Tests?\.(java|kt)$")
 SKIPS = re.compile(r"\.(skip|only|todo)\b|\bx(it|describe|test)\(|@(unittest\.)?(skip|expectedFailure)|pytest\.mark\.(skip|xfail)|"
@@ -728,8 +736,10 @@ exits with an error because of exactly this problem and would succeed once it is
 line is one added line, copied exactly from the DIFF, that the idea doesn't need or that breaks a project rule; command
 is empty. Leave blockers empty if there is none. Whatever you suspect but cannot show this way goes into doubts, short.
 Also write the PR using the project's own template and commit style: short, plain, factual, linking the issue. Claim only
-what you verified. before and after: one short plain sentence each, for a phone screen, on what a user of the project sees
-today and what they will see with this change. Describe behaviour, not code.
+what you verified. Everything that goes to GitHub is in English. before and after: one short plain sentence each, for a
+phone screen, in simple Hinglish (Hindi in Roman letters, technical words in English), on what a user of the project sees
+today and what they will see with this change. Describe behaviour, not code. samjhao: at most 3 short Hinglish lines that
+let the owner answer a maintainer's question: what was wrong, what changed, and why this way.
 If the policy requires AI disclosure, fill commit_disclosure (a commit trailer) and/or pr_disclosure exactly as it asks,
 naming {names}; otherwise leave both empty. Never add a co-author line.
 {"The owner writes the PR description personally, as this project requires. Never count that as a problem." if t['policy'].get('human_description') else ''}
@@ -744,12 +754,35 @@ def spent(c):
     return c.execute("SELECT coalesce(sum(usd),0) s FROM runs").fetchone()["s"]
 
 
+def progress(c, t, n, text, s=None):
+    left = ""
+    if s:
+        left = f" · lagbhag {max(1, round((float(kv(c, 'typical_secs') or 600) - s['secs']) / 60))} min baaki"
+    task_card(c, t["id"], t["idea"]["title"], f"{n}/5 {text}{left}")
+    now(c, f"{text} - {t['repo']}")
+
+
+PLAIN = ((r"Docker isn't running|Cannot connect", "Docker band hai. Docker Desktop kholo, phir Dobara try dabao."),
+         (r"already closed", "Is idea wala issue band ho chuka hai."), (r"is assigned to", "Issue kisi aur ko assign hai."),
+         (r"already fixes", "Koi aur isi cheez ka PR bana chuka hai."),
+         (r"no change was needed", "Code badalne ki zaroorat hi nahi nikli, problem shayad pehle se theek hai."),
+         (r"I stopped", "Dono models ne do-do baar try kiya (ya 45 min / $4 khatam), par kaam paas nahi hua."),
+         (r"project's own tests", "Project ke apne tests humare container mein paas nahi hote, isliye badlav shuru hi nahi kiya."),
+         (r"disclosure|co-author", "Is project ka AI rule aapke niyam ke saath nahi nibh sakta."),
+         (r"GitHub", "GitHub se baat karne mein dikkat aayi."))
+
+
+def plain(detail):
+    """What happened, in words for the owner."""
+    return next((words for pattern, words in PLAIN if re.search(pattern, detail, re.I)), "Ek anjaan gadbad hui.")
+
+
 def code(c, t):
     s, there = t.get("step"), paths(t)[1].exists()
     if s and there and "level" in s:
         tgit(t, "reset", "--quiet", "--hard")      # drop half-finished edits from an interrupted step
         tgit(t, "clean", "-fdq")
-        now(c, f"Continuing where it stopped - {t['repo']}")
+        progress(c, t, 2, "Jahan ruka tha wahin se chalu", s)
     else:
         why = taken(t)
         if why:
@@ -759,6 +792,7 @@ def code(c, t):
         if not s["ready"]:
             checkout(c, t)
         save(c, t)
+    progress(c, t, 1, "Project taiyar kar raha hoon", s)
     recipe = prepare_again(c, t) if s["ready"] else prepare(c, t)
     if not s["ready"]:
         s["ready"] = True
@@ -770,6 +804,7 @@ def code(c, t):
         began, before = time.monotonic(), spent(c)
         try:
             if s["phase"] == "build":
+                progress(c, t, 2, "Code likh raha hoon" if s["level"] == 1 else "Bada model kaam sambhal raha hai", s)
                 failed = ""
                 try:
                     session(c, t, recipe, "code" if s["level"] == 1 else "rescue", engineer_prompt(c, t, recipe, talk, s), DONE,
@@ -786,7 +821,7 @@ def code(c, t):
             elif s["phase"] == "test":
                 if not diff(t).strip():
                     raise RuntimeError("no change was needed, the problem may already be fixed")
-                now(c, f"Running all tests in a clean container - {t['repo']}")
+                progress(c, t, 3, "Saare tests saaf container mein chala raha hoon", s)
                 ok, out, notes = verify(t, recipe)
                 if ok:
                     s.update(phase="review", notes=notes + unproven(t, recipe))
@@ -794,6 +829,7 @@ def code(c, t):
                     again(c, t, s, "The tests fail:\n" + out)
                 keep_place(c, t)
             else:
+                progress(c, t, 4, "Doosra model review kar raha hai", s)
                 loose = weakened(t)
                 r = review(c, t, recipe, talk, s, loose)
                 blockers, doubts = confirm(t, recipe, r["blockers"], diff(t))
@@ -812,6 +848,8 @@ def code(c, t):
     if re.search("co-authored-by", r["commit_disclosure"] + r["pr_disclosure"], re.I):
         raise RuntimeError("this project wants AI listed as co-author, which you don't allow")
     record(c, t, s["writers"], True)
+    kv(c, "typical_secs", 0.7 * float(kv(c, "typical_secs") or 600) + 0.3 * s["secs"])
+    kv(c, f"samjhao:{t['id']}", r.get("samjhao", ""))
     t["ai"] = " and ".join(dict.fromkeys(models.name_of(w) for w in s["writers"] or [models.SONNET]))
     t["trailer"] = r["commit_disclosure"]
     message = r["commit_message"] + (f"\n\n{r['commit_disclosure']}" if r["commit_disclosure"] else "")
@@ -826,12 +864,13 @@ def code(c, t):
     if t["policy"].get("human_description"):
         body = ""
     keep_details(t, f"{r['pr_title']}\n\n{body}\n\n{d}")
-    signed = ["Tapping Open PR also signs the project's DCO in your name."] if t["policy"].get("needs_signoff") else []
-    offer(c, t["id"], "pr", "\n".join([f"READY - {t['repo']}: {r['pr_title']}", f"Old: {r['before']}", f"New: {r['after']}",
-          f"Tests pass, {'. '.join(notes)}." + (f" Not run here: {cut('; '.join(recipe['left_out']), 200)}." if recipe.get("left_out") else "") + (" The PR says AI helped." if r["pr_disclosure"] or r["commit_disclosure"] else "")]
-          + signed + ([f"Not sure about: {cut('; '.join(doubts), 500)}"] if doubts else [])
-          + (["This project closes PRs whose description isn't written by a person. Tap Write description and send 2-4 sentences in your own words."]
-             if t["policy"].get("human_description") else []) + [f"Full text and code: /code {t['id']}"]), sha=t["sha"], title=r["pr_title"], body=body, branch=t["branch"])
+    task_card(c, t["id"], t["idea"]["title"], "✅ Taiyar. Neeche card dekho.")
+    signed = ["PR kholo dabane se aapke naam par project ka DCO bhi sign hota hai."] if t["policy"].get("needs_signoff") else []
+    offer(c, t["id"], "pr", "\n".join([f"TAIYAR - {t['repo']}: {r['pr_title']}", f"Pehle: {r['before']}", f"Ab: {r['after']}",
+          f"Tests paas, {'. '.join(notes)}." + (f" Yahan nahi chale: {cut('; '.join(recipe['left_out']), 200)}." if recipe.get("left_out") else "") + (" PR mein likha hai ki AI ne madad ki." if r["pr_disclosure"] or r["commit_disclosure"] else "")]
+          + signed + ([f"Pakka nahi: {cut('; '.join(doubts), 500)}"] if doubts else [])
+          + (["Yeh project sirf insaan ki likhi description maanta hai. Description likho dabao aur 2-4 lines apne shabdon mein (English) bhejo."]
+             if t["policy"].get("human_description") else []) + [f"Poora code: /code {t['id']}"]), sha=t["sha"], title=r["pr_title"], body=body, branch=t["branch"])
 
 
 def prepare_again(c, t):
@@ -846,7 +885,7 @@ def prepare_again(c, t):
 def ask(c, t):
     issue = next((m for u in t["idea"]["evidence"] for m in [re.match(rf"https://github\.com/{re.escape(t['repo'])}/issues/(\d+)", u)] if m), None)
     r = ai(c, "draft", t["repo"], f"""
-Write a short {'comment for the existing issue' if issue else 'new GitHub issue'} asking whether the maintainers would
+Write, in English, a short {'comment for the existing issue' if issue else 'new GitHub issue'} asking whether the maintainers would
 welcome this change, and offering to do it. Plain, polite, 3-6 sentences, no flattery, no hard promises. title is empty
 for a comment. {'Owner feedback: ' + t['feedback'] if t.get('feedback') else ''}
 IDEA: {json.dumps(t['idea'])}
@@ -854,14 +893,14 @@ POLICY: {json.dumps(t['policy'])}""", obj(title=S, text=S), sync(t["repo"]))
     t.pop("feedback", None)
     number = int(issue[1]) if issue else 0
     save(c, t, "await_ask")
-    where = f"comment on issue #{number}" if number else f"new issue: {r['title']}"
-    offer(c, t["id"], "comment", f"ASK FIRST - {t['repo']}\n{where}\n\n{r['text']}", number=number, title=r["title"], text=r["text"])
+    where = f"issue #{number} par comment" if number else f"naya issue: {r['title']}"
+    offer(c, t["id"], "comment", f"PEHLE POOCHNA HAI - {t['repo']}\n{where}\n\n{r['text']}", number=number, title=r["title"], text=r["text"])
 
 
 def discord_draft(c, t):
     fb = f"Owner feedback: {t.pop('feedback')}" if t.get("feedback") else ""
     r = ai(c, "draft", t["repo"], f"""
-Write a short Discord message asking the project team to review this PR. 2-4 plain sentences: what it fixes, why it
+Write, in English, a short Discord message asking the project team to review this PR. 2-4 plain sentences: what it fixes, why it
 matters, the link. No hype, no pinging people. {fb}
 PR: {t['pr_url']}
 IDEA: {json.dumps(t['idea'])}""", obj(text=S), sync(t["repo"]))
@@ -869,10 +908,25 @@ IDEA: {json.dumps(t['idea'])}""", obj(text=S), sync(t["repo"]))
     t["want_discord"] = False
     save(c, t)
     say(r["text"])
-    offer(c, t["id"], "discord", "Copy the message above into the project's Discord yourself, then tap.", text=r["text"])
+    offer(c, t["id"], "discord", "Upar wala message project ke Discord mein khud paste karo, phir tap karo.", text=r["text"])
 
 
 SORTED = obj(items={"type": "array", "items": obj(id=S, kind={"enum": ["reply", "change", "nothing", "critical"]}, why=S)})
+
+
+def merge_main(t):
+    """Start merging the newest main branch into our branch. Returns what the writer has to do about it."""
+    upstream = sync(t["repo"])
+    tgit(t, "fetch", "--quiet", str(upstream), "HEAD")
+    tgit(t, "update-ref", "refs/pilot/base", "FETCH_HEAD")
+    try:
+        tgit(t, "-c", "user.name=wip", "-c", "user.email=wip", "merge", "--no-commit", "--no-ff", "refs/pilot/base")
+        return [], "The newest main branch has been merged into this branch. Make sure the change still works with it."
+    except subprocess.CalledProcessError:
+        files = tgit(t, "diff", "--name-only", "--diff-filter=U").split("\n")
+        files = [f for f in files if f]
+        return files, ("The newest main branch is being merged into this branch. Resolve every conflict marker, keeping what both "
+                       "sides meant, in: " + ", ".join(files))
 
 
 def respond(c, t):
@@ -881,19 +935,21 @@ def respond(c, t):
         r = ai(c, "sort", t["repo"], f"""
 Sort these messages on a pull request. change: asks for a code or text change, or CI failed. reply: needs an answer only.
 critical: security problem, legal or licence concern, anger, or a request to stop. nothing: thanks, approval or bot noise.
-MESSAGES: {json.dumps(inbox)}""", SORTED, empty())
+MESSAGES: {json.dumps([m for m in inbox if m['type'] != 'conflict'])}""", SORTED, empty())
         kinds = {i["id"]: i for i in r["items"]}
         for m in inbox:
             if kinds.get(m["id"], {}).get("kind") == "critical" and m["id"] not in t.setdefault("warned", []):
                 t["warned"].append(m["id"])
                 save(c, t)
-                say(f"URGENT on {t['pr_url']}\n{m['who']}: {cut(m['text'], 800)}")
-        inbox = t["inbox"] = [m for m in inbox if kinds.get(m["id"], {"kind": "reply"})["kind"] != "nothing"]
+                say(f"🚨 URGENT {t['pr_url']}\n{m['who']}: {cut(m['text'], 800)}", urgent=True)
+        inbox = t["inbox"] = [m for m in inbox if m["type"] == "conflict" or kinds.get(m["id"], {"kind": "reply"})["kind"] != "nothing"]
         if not inbox:
             return save(c, t, "live")
     checkpoint = t["pushed"]
     tgit(t, "reset", "--quiet", "--hard", checkpoint)
     tgit(t, "clean", "-fdq")
+    merging = any(m["type"] == "conflict" for m in inbox)
+    conflicted, todo = merge_main(t) if merging else ([], "")
     prompt = f"""
 You look after this pull request for its author. The changed project is your working directory.
 For each message, make the change it reasonably asks for, and write a reply to people (not to CI failures). If a request is
@@ -902,16 +958,21 @@ Never claim something you didn't do, and never deny or dodge a question about AI
 You can run commands with the run tool. The full test suite is run again after you finish, and replies are only sent if it
 passes, so don't mention running or not running tests. commit_message: one short imperative line about the code change, public, or empty.
 note_to_owner: private, one short sentence on anything the author must check, or empty.
-before and after: private, one short plain sentence each on how behaviour changes. Empty if no code changed.
+before and after: private, one short plain Hinglish sentence each on how behaviour changes. Empty if no code changed.
+samjhao: private, at most 3 short Hinglish lines on what you changed and why. Replies and commit_message are in English.
+{todo}
 reply ids must match the message ids.
 {'OWNER FEEDBACK, follow it: ' + t['feedback'] if t.get('feedback') else ''}
 {lessons(c, t['repo'], use=True)}
 PR: {json.dumps(t['idea'])}
 MESSAGES: {json.dumps(inbox)}"""
-    schema = obj(commit_message=S, note_to_owner=S, before=S, after=S, replies={"type": "array", "items": obj(id=S, text=S)})
+    schema = obj(commit_message=S, note_to_owner=S, before=S, after=S, samjhao=S, replies={"type": "array", "items": obj(id=S, text=S)})
     recipe = prepare_again(c, t)
     r = session(c, t, recipe, "reply", prompt, schema)
     sha, notes = checkpoint, []
+    kv(c, f"samjhao:{t['id']}", r.get("samjhao", ""))
+    if any(re.search(r"^<{7} ", (paths(t)[1] / f).read_text(errors="replace"), re.M) for f in conflicted if (paths(t)[1] / f).is_file()):
+        raise RuntimeError("couldn't resolve the conflict with the main branch")
     if diff(t, checkpoint).strip():
         ok, out, odd = verify(t, recipe)
         for stage in ("code", "rescue", "rescue"):
@@ -922,27 +983,30 @@ MESSAGES: {json.dumps(inbox)}"""
         if not ok:
             event(c, t["repo"], "tests_failed", f"task {t['id']}", out[-800:])
             raise RuntimeError(f"the tests still fail after the follow-up change:\n{out[-500:]}")
-        d, notes = diff(t, checkpoint), warnings(t, checkpoint) + odd + weakened(t, checkpoint)
+        since = "refs/pilot/base" if merging else checkpoint        # after a merge, show our change, not everything main did
+        d, notes = diff(t, since), warnings(t, since) + odd + weakened(t, since)
         if d.strip():
             trailer = f"\n\n{t['trailer']}" if t.get("trailer") else ""
-            sha = commit(t, (r["commit_message"].strip() or "Address review feedback").splitlines()[0][:100] + trailer)
+            title = "Merge the main branch" if merging else (r["commit_message"].strip() or "Address review feedback").splitlines()[0][:100]
+            sha = commit(t, title + trailer)
             keep_details(t, f"{r['commit_message']}\n\n{d}")
     close_box(t)
-    known = {m["id"]: m for m in inbox if m["type"] != "ci"}
+    known = {m["id"]: m for m in inbox if m["type"] not in ("ci", "conflict")}
     replies = [{"id": x["id"], "type": known[x["id"]]["type"], "text": NO_COAUTHOR.sub("", x["text"])} for x in r["replies"] if x["id"] in known]
     t.pop("feedback", None)
     if sha == checkpoint and not replies:
         t["inbox"] = []
-        say(f"{t['pr_url']}\nNothing to send: {r['note_to_owner']}")
+        say(f"{t['pr_url']}\nBhejne ko kuch nahi: {r['note_to_owner']}")
         return save(c, t, "live")
     save(c, t, "await_reply")
-    lines = [f"REPLY - {t['pr_url']}"]
+    lines = [f"JAWAB - {t['pr_url']}"]
     for x in replies:
-        lines += [f"{known[x['id']]['who']}: {cut(known[x['id']]['text'], 150)}", f"You: {x['text']}"]
+        lines += [f"{known[x['id']]['who']}: {cut(known[x['id']]['text'], 150)}", f"Aap: {x['text']}"]
     if sha != checkpoint:
-        lines += [f"Old: {r['before']}", f"New: {r['after']}", f"Tests pass, {'. '.join(notes)}. Code: /code {t['id']}"]
+        lines += (["Main branch ke saath conflict theek kiya."] if merging else []) + [f"Pehle: {r['before']}", f"Ab: {r['after']}",
+                  f"Tests paas, {'. '.join(notes)}. Code: /code {t['id']}"]
     if r["note_to_owner"]:
-        lines.append(f"Check: {r['note_to_owner']}")
+        lines.append(f"Dhyan do: {r['note_to_owner']}")
     offer(c, t["id"], "reply", "\n".join(lines), sha=sha, replies=replies)
 
 
@@ -970,7 +1034,7 @@ def execute(c, a):
         raise RuntimeError("this action was not approved")
     if kind == "lesson":
         if c.execute("SELECT count(*) n FROM lessons WHERE active=1 AND scope=?", (p["scope"],)).fetchone()["n"] >= 15:
-            return say("That scope already has 15 lessons, so I didn't add it.")
+            return say("Is scope mein 15 sabak ho chuke hain, isliye nahi joda.")
         c.execute("INSERT INTO lessons(scope,text,evidence) VALUES(?,?,?)", (p["scope"], p["text"], p["evidence"]))
         return c.commit()
     if kind == "order":
@@ -990,7 +1054,7 @@ def execute(c, a):
             r = once(c, f"done:{a['id']}", lambda: gh_write("POST", f"{repo}/issues", title=p["title"], body=p["text"]))
             t["issue"], t["seen"] = r["number"], []
         save(c, t, "waiting")
-        say(f"Posted: {r['html_url']}\nI'll tell you when someone answers.")
+        say(f"Post ho gaya: {r['html_url']}\nKoi jawab dega to bataunga.")
     elif kind == "pr":
         if needs_words(t, p):
             raise RuntimeError("this project wants a description in your own words. Tap Write description first")
@@ -1009,10 +1073,10 @@ def execute(c, a):
         head = f"{fork.split('/')[0]}:{p['branch']}"
         old = gh(f"{repo}/pulls?state=open&head={head}")
         r = old[0] if old else gh_write("POST", f"{repo}/pulls", title=p["title"], body=p["body"], head=head, base=base["default_branch"])
-        t.update(pr=r["number"], pr_url=r["html_url"], fork=fork, pushed=p["sha"], seen=[], inbox=[], want_discord=True)
+        t.update(pr=r["number"], pr_url=r["html_url"], fork=fork, pushed=p["sha"], seen=[], inbox=[], want_discord=True, opened=time.time())
         save(c, t, "live")
         event(c, t["repo"], "pr_opened", t["pr_url"], p["title"])
-        say(f"PR opened: {t['pr_url']}")
+        say(f"PR khul gaya: {t['pr_url']}")
     elif kind == "reply":
         if p["sha"] != t["pushed"]:
             push(t, t["fork"], p["sha"], t["branch"])
@@ -1026,7 +1090,12 @@ def execute(c, a):
             t["seen"].append(f"line-{r['id']}" if x["type"] == "line" else r["id"])
         t["inbox"] = []
         save(c, t, "live")
-        say(f"Sent: {t['pr_url']}")
+        say(f"Bhej diya: {t['pr_url']}")
+    elif kind == "nudge":
+        r = once(c, f"done:{a['id']}", lambda: gh_write("POST", f"{repo}/issues/{t['pr']}/comments", body=p["text"]))
+        t["seen"].append(r["id"])
+        save(c, t)
+        say(f"Reminder bhej diya: {t['pr_url']}")
 
 
 # ---------- watching, no AI ----------
@@ -1084,7 +1153,7 @@ def watch(c):
             if new:
                 t.setdefault("answers", []).extend(f"{m['who']}: {m['text']}" for m in new)
                 save(c, t)
-                offer(c, t["id"], "start", f"ANSWER - https://github.com/{t['repo']}/issues/{t['issue']}\n\n" + "\n\n".join(t["answers"][-5:]))
+                offer(c, t["id"], "start", f"JAWAB AAYA - https://github.com/{t['repo']}/issues/{t['issue']}\n\n" + "\n\n".join(t["answers"][-5:]))
             continue
         pr = gh(f"repos/{t['repo']}/pulls/{t['pr']}")
         new = new_comments(t, me)
@@ -1100,20 +1169,42 @@ def watch(c):
                                                   "WHERE e.kind IN ('merged','closed') ORDER BY e.id DESC LIMIT 2")]
             if last == ["closed", "closed"]:
                 kv(c, "stopped", "1")
-                say("Two PRs in a row were closed without merging, so I've stopped. Look at the comments, then send /resume.")
-            say(f"{end.upper()}: {t['pr_url']}" + "".join(f"\n{m['who']}: {cut(m['text'], 500)}" for m in new))
+                say("Lagataar do PR bina merge ke band hue, isliye maine sab rok diya. Comments dekho, phir /chalu bhejo.", sound=True)
+            say(("🎉 MERGE ho gaya: " if end == "merged" else "PR band hua: ") + t['pr_url'] + "".join(f"\n{m['who']}: {cut(m['text'], 500)}" for m in new))
             continue
+        conflict = silence(c, t, pr, new)
         ci = ci_failures(t)
         if ci:
-            say(f"CI failed on {t['pr_url']}: " + ", ".join(m["text"].split("\n")[0] for m in ci) + "\nI'm looking into it.")
-        if pr["mergeable"] is False and not t.get("conflict"):
-            t["conflict"] = True
-            say(f"{t['pr_url']} now conflicts with the main branch. I don't fix conflicts yet, so this one needs you.")
-        t.setdefault("inbox", []).extend(new + ci)
-        if new or ci:
+            say(f"CI fail hua {t['pr_url']}: " + ", ".join(m["text"].split("\n")[0] for m in ci) + "\nDekh raha hoon.")
+        t.setdefault("inbox", []).extend(new + ci + conflict)
+        if new or ci or conflict:
             c.execute("UPDATE actions SET status='replaced' WHERE task=? AND kind='reply' AND status='pending'", (t["id"],))
             t["state"] = "respond"
         save(c, t)
+
+
+def silence(c, t, pr, new):
+    """An open PR nobody answers must not block its repo. Also notices a conflict with the main branch."""
+    if "opened" not in t:
+        t["opened"] = calendar.timegm(time.strptime(pr["created_at"], "%Y-%m-%dT%H:%M:%SZ")) if pr.get("created_at") else time.time()
+    if new:
+        t["heard"] = time.time()
+        t.pop("stale", None)
+        t.pop("nudged", None)
+        c.execute("UPDATE actions SET status='replaced' WHERE task=? AND kind='nudge' AND status='pending'", (t["id"],))
+    quiet = (time.time() - max(t["opened"], t.get("heard", 0))) / 86400
+    if quiet > QUIET_DAYS and not t.get("nudged"):
+        t["nudged"] = True
+        text = "Hi! Is there anything I can change to make this easier to review? Happy to adjust."
+        offer(c, t["id"], "nudge", f"{int(quiet)} din se koi jawab nahi: {t['pr_url']}\nYeh reminder bhejun?\n\n{text}", text=text)
+    if quiet > FREE_DAYS and not t.get("stale"):
+        t["stale"] = True
+        say(f"{FREE_DAYS} din se jawab nahi: {t['pr_url']}\nPR khula rahega aur dekhta rahunga, par {t['repo']} agle idea ke liye free hai.")
+    if pr.get("mergeable") is False and t.get("conflict") != t["pushed"]:
+        t["conflict"] = t["pushed"]
+        return [{"id": f"conflict-{t['pushed'][:12]}", "type": "conflict", "who": "GitHub",
+                 "text": "The branch conflicts with the newest main branch.", "where": ""}]
+    return []
 
 
 # ---------- learning ----------
@@ -1143,12 +1234,12 @@ EXISTING LESSONS: {json.dumps(have)}""", LESSONS, empty())
             c.execute("UPDATE lessons SET helped=helped+1 WHERE id=?", (h["lesson"],))
     for l in c.execute("SELECT * FROM lessons WHERE active=1 AND uses>=5 AND helped=0").fetchall():
         c.execute("UPDATE lessons SET active=0 WHERE id=?", (l["id"],))
-        say(f"Removed a lesson that didn't help in {l['uses']} tasks: {l['text']}")
+        say(f"Ek sabak hataya jo {l['uses']} tasks mein kaam nahi aaya: {l['text']}")
     c.commit()
     for n in r["new"][:3]:
         e = by_id.get(n["evidence"].strip())
         if e and n["scope"] in scopes:
-            offer(c, 0, "lesson", f"LESSON ({n['scope']})\n\n{n['text']}\n\nBecause: {cut(e['text'], 500)}\n{e['ref']}",
+            offer(c, 0, "lesson", f"SABAK ({n['scope']})\n\n{n['text']}\n\nKyunki: {cut(e['text'], 500)}\n{e['ref']}",
                   scope=n["scope"], text=cut(n["text"], 300), evidence=e["ref"])
     kv(c, "retro_event", ev[-1]["id"])
 
@@ -1164,8 +1255,8 @@ def suggest_order(c):
     if better:
         best = max(better, key=rate.get)
         new = [best] + [m for m in now_order if m != best]
-        offer(c, 0, "order", f"MODEL ORDER\n\n{best} got {rate[best]:.0%} of its changes through, {now_order[0]} {rate[now_order[0]]:.0%}. "
-              f"Use {best} first for writing code?", role="engineer", order=new)
+        offer(c, 0, "order", f"MODEL ORDER\n\n{best} ke {rate[best]:.0%} badlav paas hue, {now_order[0]} ke {rate[now_order[0]]:.0%}. "
+              f"Code ke liye {best} ko pehle rakhun?", role="engineer", order=new)
 
 
 def score(c):
@@ -1174,9 +1265,14 @@ def score(c):
     yes, no = (n(f"SELECT count(*) FROM events WHERE kind='idea_{k}'") for k in ("approved", "rejected"))
     rounds = n("SELECT avg(coalesce(json_extract(data,'$.rounds'),0)) FROM tasks WHERE json_extract(data,'$.pr') IS NOT NULL")
     usd = n("SELECT sum(usd) FROM runs")
-    return "\n".join(["SCORE (targets are for the first 5 PRs)", f"PRs merged: {merged} of {merged + closed} finished (target 3 of 5)",
-                      f"Ideas you approved: {yes} of {yes + no} (target: half)", f"Fix rounds per PR: {rounds:.1f} (target: 2 or fewer)",
-                      f"AI use per merged PR: {'$%.2f at API prices' % (usd / merged) if merged else 'nothing merged yet'}"])
+    return "\n".join(["SCORE (target pehle 5 PR ke liye)", f"PR merge hue: {merged} / {merged + closed} (target 5 mein 3)",
+                      f"Aapne approve kiye ideas: {yes} / {yes + no} (target: aadhe)", f"Har PR par fix rounds: {rounds:.1f} (target: 2 ya kam)",
+                      f"Har merge hue PR ka AI kharcha: {'$%.2f (API rate par)' % (usd / merged) if merged else 'abhi koi merge nahi'}"])
+
+
+def busy(c, repo):
+    """One open PR per repo, not counting one that got no answer for 30 days."""
+    return any(not json.loads(r["data"]).get("stale") for r in c.execute(f"SELECT data FROM tasks WHERE repo=? AND state IN {BUSY}", (repo,)))
 
 
 def advance(c, stopped):
@@ -1190,10 +1286,9 @@ def advance(c, stopped):
                 save(c, t, "queued")        # no need to ask yourself for permission
             if t["state"] == "queued":
                 check_limits(c, new_work=True)
-                if c.execute(f"SELECT 1 FROM tasks WHERE repo=? AND state IN {BUSY}", (t["repo"],)).fetchone():
+                if busy(c, t["repo"]):
                     continue
                 save(c, t, "code")
-                say(f"Started: {t['idea']['title']}")
             if t["state"] == "live":
                 if t.get("want_discord"):
                     discord_draft(c, t)
@@ -1209,4 +1304,8 @@ def advance(c, stopped):
             t["failed_in"], t["want_discord"] = t["state"], False
             save(c, t, "live" if t.get("pr") else "failed")   # an open PR stays watched
             detail = (e.stderr or "") if isinstance(e, subprocess.CalledProcessError) else str(e)
-            say(f"Task {t['id']} ({t['idea']['title']}) stopped while in '{t['failed_in']}'.\n{cut(detail or type(e).__name__, 900)}\n\nSend /retry {t['id']} or /drop {t['id']}")
+            detail = detail or type(e).__name__
+            keys = [button("Dobara try", f"t:retry:{t['id']}")] + ([] if t.get("pr") else [button("Chhodo", f"t:drop:{t['id']}")])
+            task_card(c, t["id"], t["idea"]["title"], "❌ Ruk gaya. Neeche wajah dekho.")
+            say(f"❌ {t['idea']['title']}\nKya hua: {plain(detail)}\nKuch bhi publish nahi hua."
+                + (" PR par nazar rakhna jaari hai." if t.get("pr") else "") + f"\n\nDetail: {cut(detail, 500)}", keys)

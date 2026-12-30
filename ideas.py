@@ -27,9 +27,11 @@ def research(name):
             if "pull_request" not in i and i["html_url"] not in seen:
                 seen.add(i["html_url"])
                 issues.append(issue(i))
-    merged, refused = [], []
+    merged, refused, outside = [], [], [0, 0]       # outsiders' PRs: merged, closed without
     for p in gh(f"repos/{name}/pulls?state=closed&sort=updated&direction=desc&per_page=60"):
         row = {"url": p["html_url"], "title": p["title"], "by": p["author_association"], "body": cut(p["body"], 300)}
+        if p["author_association"] in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER"):
+            outside[0 if p["merged_at"] else 1] += 1
         if p["merged_at"]:
             merged.append(row)
         elif len(refused) < 12:
@@ -40,6 +42,7 @@ def research(name):
         "about": {"url": info["html_url"], "description": info["description"], "language": info["language"],
                   "stars": info["stargazers_count"], "last_push": info["pushed_at"]},
         "open_issues": issues, "merged_prs": merged, "closed_without_merge": refused,
+        "outsider_prs": {"merged": outside[0], "closed_without_merge": outside[1]},
         "open_prs": [{"url": p["html_url"], "title": p["title"]} for p in gh(f"repos/{name}/pulls?state=open&per_page=100")],
         "releases": [{"url": r["html_url"], "name": r["name"] or r["tag_name"], "notes": cut(r["body"], 1500)}
                      for r in gh(f"repos/{name}/releases?per_page=4")],
@@ -117,21 +120,20 @@ def keep(idea, known):
     return bool(idea["evidence"])
 
 
-def show(c, row):
+def show(c, row, sound=None):
     i = json.loads(row["body"])
-    lines = [f"IDEA {row['id']} - {row['repo']}: {i['title']}", f"Now: {i['problem']}", f"After: {i['approach']}",
+    lines = [f"IDEA {row['id']} - {row['repo']}: {i['title']}", f"Abhi: {i['problem']}", f"Baad mein: {i['approach']}",
              f"{i['size'].capitalize()} {i['kind']}, value {i['value']}/5, merge chance {i['merge_chance']}/5. Risk: {i['risk']}", i["evidence"][0]]
     tag = f"{row['id']}:{row['hash']}"
-    say("\n".join(lines), [{"text": "Approve", "callback_data": "a:" + tag}, {"text": "Reject", "callback_data": "r:" + tag},
-                           {"text": "Edit", "callback_data": "e:" + tag}])
+    say("\n".join(lines), [button("Haan, banao", "a:" + tag), button("Nahi", "r:" + tag), button("Badlo", "e:" + tag)], sound=sound)
 
 
 def propose(c, name):
     path = sync(name)
     policy = read_policy(c, name, path)
     if policy["stance"] == "banned" or not policy["verified"]:
-        why = "bans AI contributions" if policy["stance"] == "banned" else "has an AI policy I couldn't confirm"
-        return say(f"Skipping {name}: it {why}.\n\"{policy['quote']}\"\nSource: {policy['file'] or 'maintainer comments on closed PRs'}")
+        why = "AI contributions mana karta hai" if policy["stance"] == "banned" else "ka AI rule main confirm nahi kar paya"
+        return say(f"{name} ko chhod raha hoon: yeh {why}.\n\"{policy['quote']}\"\nSource: {policy['file'] or 'band PRs par maintainers ke comments'}")
     data = research(name)
     own = name.split("/")[0].lower() == gh("user")["login"].lower()
     past = [{"title": json.loads(r["body"])["title"], "status": r["status"], "feedback": r["feedback"]}
@@ -151,8 +153,10 @@ Rules:
 {"- The person you work for owns this project. Their notes count as demand; cite the repo URL as evidence for those." if own else ""}
 - No typo-only or cosmetic changes. A maintainer must gain more than the review costs them.
 - ask_first is true for anything beyond a small fix, or whenever the project expects an issue first.
-- Write problem and approach in one short plain sentence each, for someone reading on a phone: what happens today, and
-  what will happen instead. Describe behaviour, not code. risk is a few words.
+- Prefer small changes that somebody asked for. Anything bigger is asked about on its issue before any code is written.
+- Write direction, problem, approach and risk in simple Hinglish (Hindi in Roman letters, technical words in English),
+  for someone reading on a phone: problem is what happens today, approach what will happen instead, one short sentence
+  each. Describe behaviour, not code. risk is a few words. title stays in English.
 - Notes may come from a private chat: use them to understand direction, never quote them.
 {lessons(c, name, use=True)}
 CONTRIBUTION POLICY: {json.dumps(policy)}
@@ -160,16 +164,18 @@ PAST IDEAS: {json.dumps(past)}
 DATA: {json.dumps({**data, "notes_from_owner_and_discord": notes})}""", IDEAS, path)
     known = urls_in(data)
     ideas = [i for i in out["ideas"][:MAX_IDEAS] if keep(i, known)]
-    rule = {"disclose": f"requires AI disclosure: {policy['disclosure_format']}", "allowed": "allows AI help",
-            "unstated": "no AI rule found"}[policy["stance"]]
-    links = "\nCheck these rules yourself, I can't read them: " + ", ".join(policy["external_policy_links"]) \
+    rule = {"disclose": f"AI disclosure chahiye: {policy['disclosure_format']}", "allowed": "AI ki madad chalti hai",
+            "unstated": "AI ka koi rule nahi mila"}[policy["stance"]]
+    links = "\nYeh rules khud dekh lo, main padh nahi sakta: " + ", ".join(policy["external_policy_links"]) \
         if policy["external_policy_links"] else ""
-    say(f"{name}\n\nWhere it's heading: {out['direction']}\n\nAI policy: {rule}{links}\n\n{len(ideas)} idea(s) follow.")
-    for i in ideas:
+    theirs = data.get("outsider_prs", {})
+    odds = f"\nBahar walon ke haal ke PR: {theirs.get('merged', 0)} merge, {theirs.get('closed_without_merge', 0)} bina merge band."
+    say(f"{name}\n\nProject kis taraf ja raha hai: {out['direction']}\n\nAI rule: {rule}{links}{odds}\n\n{len(ideas)} idea(s) aa rahe hain.")
+    for n, i in enumerate(ideas):
         body = json.dumps(i, sort_keys=True)
         cur = c.execute("INSERT INTO ideas(repo,body,hash,status) VALUES(?,?,?,'pending')", (name, body, digest(body)))
         c.commit()
-        show(c, c.execute("SELECT * FROM ideas WHERE id=?", (cur.lastrowid,)).fetchone())
+        show(c, c.execute("SELECT * FROM ideas WHERE id=?", (cur.lastrowid,)).fetchone(), sound=n == 0)      # one sound for the lot
 
 
 def revise(c, row):
@@ -177,7 +183,7 @@ def revise(c, row):
     path = core.DATA / "repos" / row["repo"].replace("/", "__")
     new = ai(c, "revise", row["repo"], f"""
 Revise this contribution idea to follow the owner's feedback. Check the code in the working directory first.
-Keep the evidence URLs. Keep the text short and plain.
+Keep the evidence URLs. Keep the text short and plain: problem, approach and risk in simple Hinglish, title in English.
 IDEA: {row['body']}
 OWNER FEEDBACK: {row['feedback']}""", IDEA, path)
     if not keep(new, set(old["evidence"])):

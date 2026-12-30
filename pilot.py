@@ -8,25 +8,18 @@ pilot.py test       self-test, no network and no AI
 pilot.py install    run the guard every minute with launchd, which keeps the listener running
 pilot.py uninstall  stop both
 """
-import fcntl, json, os, re, signal, sqlite3, subprocess, sys, time, traceback
+import difflib, fcntl, json, os, re, signal, sqlite3, subprocess, sys, time, traceback
 from pathlib import Path
 
 from core import *
 import core, ideas, tasks
 
-HELP = """/add owner/repo - start watching a repo
-/remove owner/repo - stop working on a repo
-/run owner/repo - look for new ideas in one repo (just /run for all)
-/note owner/repo text - save a Discord message or your own hint
-/discord owner/repo channel_id - read a channel from your own server
-/status - what is going on
-/log - the last 15 steps
-/code N - the full text and code of a change
-/score - how well it is doing
-/limits 60 80 - % of your Claude plan: nothing new above the first, pause above the second
-/retry N, /drop N - for a stopped task
-/stop - halt everything
-/resume - start again"""
+COMMANDS = {"/kaam": "abhi kya chal raha hai", "/ideas": "ideas dekho ya naye dhundo", "/repos": "repos dekho ya hatao",
+            "/roko": "sab roko", "/chalu": "dobara chalu karo"}
+HELP = "\n".join(f"{k} - {v}" for k, v in COMMANDS.items()) + "\nNaya repo jodne ke liye uska GitHub link bhej do. Baaki sab buttons se hota hai."
+STATES = {"ask": "sawal likh raha hoon", "await_ask": "aapke tap ka intezaar", "waiting": "maintainer ke jawab ka intezaar",
+          "queued": "line mein", "code": "ban raha hai", "await_pr": "aapke tap ka intezaar", "live": "PR khula hai",
+          "respond": "comments dekh raha hoon", "await_reply": "aapke tap ka intezaar", "failed": "ruk gaya"}
 REPO_RE = re.compile(r"(?:https?://github\.com/)?([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?/?$")
 LABEL = "local.opensourcery.tick"
 PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
@@ -46,84 +39,180 @@ def handle(c, u):
         return
     q = u.get("callback_query")
     if q:
-        reply = decide(c, q.get("data", ""))
+        data = q.get("data", "")
+        reply = decide(c, data) if re.match(r"[areYNE]:", data) else menu(c, data)
         try:
-            core.tg("answerCallbackQuery", callback_query_id=q["id"], text=reply[:180])
+            core.tg("answerCallbackQuery", callback_query_id=q["id"], text=(reply or "OK")[:180])
         except RuntimeError:
             pass             # taps older than a few minutes can't be acknowledged; the decision still counts
-        return say(reply)
-    text = (u["message"].get("text") or "").strip()
+        return reply and say(reply)
+    command(c, (u["message"].get("text") or "").strip())
+
+
+def command(c, text):
     cmd, _, arg = text.partition(" ")
-    arg = arg.strip()
+    cmd, arg = cmd.split("@")[0].lower() if cmd.startswith("/") else cmd, arg.strip()
+    cmd = {"/stop": "/roko", "/resume": "/chalu"}.get(cmd, cmd)
     known = lambda name: c.execute("SELECT 1 FROM repos WHERE name=?", (name,)).fetchone()
-    if cmd == "/add":
+    if cmd == "/kaam":
+        return show_work(c)
+    if cmd == "/ideas":
+        return show_ideas(c)
+    if cmd in ("/repos", "/add"):
         m = REPO_RE.match(arg)
-        if not m:
-            return say("Send it like this: /add owner/repo")
-        name = f"{m[1]}/{m[2]}"
-        c.execute("INSERT INTO repos(name) VALUES(?) ON CONFLICT(name) DO UPDATE SET want_run=1", (name,))
-        kv(c, "off:" + name, "0")
-        kv(c, "prep:" + name, "1")
-        return say(f"Added {name}. Research takes a few minutes, then I install the project so its first change starts fast.")
+        if m:
+            return say(add(c, f"{m[1]}/{m[2]}"))
+        return say("Aise bhejo: /add owner/repo") if cmd == "/add" or arg else show_repos(c)
     if cmd == "/remove":
         m = REPO_RE.match(arg)
-        return say(remove(c, f"{m[1]}/{m[2]}") if m else "Send it like this: /remove owner/repo")
+        return say(remove(c, f"{m[1]}/{m[2]}") if m else "Aise bhejo: /remove owner/repo")
     if cmd == "/run":
         m = REPO_RE.match(arg)
         if arg and not m:
-            return say("Send it like this: /run owner/repo, or just /run for all repos")
-        name = f"{m[1]}/{m[2]}" if m else ""
-        n = c.execute("UPDATE repos SET want_run=1 WHERE (?='' OR name=? COLLATE NOCASE) AND name NOT IN (SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1')", (name, name)).rowcount
-        c.commit()
-        if not n:
-            return say(f"{name or 'No repo'} isn't on the list. Use /add owner/repo")
-        return say(f"Looking for new ideas in {name or f'{n} repo(s)'}.")
-    if cmd == "/stop":
+            return say("Aise bhejo: /run owner/repo, ya sirf /run")
+        return say(run_research(c, f"{m[1]}/{m[2]}" if m else ""))
+    if cmd == "/roko":
         kv(c, "stopped", "1")
         stop_worker()
-        return say("Stopped. Send /resume to start again.")
-    if cmd == "/resume":
+        return say("Sab rok diya. Dobara shuru karne ko /chalu.")
+    if cmd == "/chalu":
         kv(c, "stopped", "0")
         kv(c, "paused_until", "0")
-        return say("Running again.")
+        return say("Phir se chalu.")
     if cmd == "/status":
         return say(status(c))
     if cmd == "/code":
-        f = core.DATA / "changes" / f"{int(arg) if arg.isdecimal() else 0}.diff"
-        return core.send_file(f.name, f.read_text()) if f.exists() else say("No change saved for that task.")
+        return send_code(int(arg) if arg.isdecimal() else 0)
     if cmd == "/score":
         return say(tasks.score(c))
     if cmd == "/log":
         rows = c.execute("SELECT text, strftime('%H:%M', created, 'localtime') t FROM steps ORDER BY id DESC LIMIT 15").fetchall()
-        return say("\n".join(f"{r['t']} {r['text']}" for r in reversed(rows)) or "Nothing yet.")
+        return say("\n".join(f"{r['t']} {r['text']}" for r in reversed(rows)) or "Abhi kuch nahi.")
     if cmd == "/limits":
         m = re.fullmatch(r"(\d{1,2}) (\d{1,2})", arg)
         if m and 0 < int(m[1]) <= int(m[2]) <= 95:
             kv(c, "limits", json.dumps([int(m[1]), int(m[2])]))
             kv(c, "paused_until", "0")
         slow, pause = core.limits(c)
-        return say(f"Nothing new above {slow}%, everything waits above {pause}%. Change it like this: /limits 60 80 (95 at most)")
+        return say(f"{slow}% ke baad naya kaam nahi, {pause}% ke baad sab ruka. Badalne ko: /limits 60 80 (zyada se zyada 95)")
     if cmd in ("/retry", "/drop") and arg.isdigit():
         return say(unstick(c, cmd, int(arg)))
     if cmd in ("/note", "/discord"):
         name, _, rest = arg.partition(" ")
         rest = rest.strip()
         if not rest or not known(name) or (cmd == "/discord" and not rest.isdigit()):
-            return say(f"Send it like this: {cmd} owner/repo {'text' if cmd == '/note' else 'channel_id'} (add the repo first)")
+            return say(f"Aise bhejo: {cmd} owner/repo {'text' if cmd == '/note' else 'channel_id'} (pehle repo jodo)")
         if cmd == "/note":
             c.execute("INSERT INTO notes(repo,text) VALUES(?,?)", (name, rest))
         else:
             old = json.loads(c.execute("SELECT channels FROM repos WHERE name=?", (name,)).fetchone()["channels"])
             c.execute("UPDATE repos SET channels=? WHERE name=?", (json.dumps(sorted({*old, rest})), name))
         c.commit()
-        return say("Saved. I'll use it in the next run.")
+        return say("Save ho gaya. Agli baar use karunga.")
     table, _, rid = kv(c, "editing").partition(":")
     if rid and text and not text.startswith("/"):
         n = c.execute(f"UPDATE {'actions' if table == 'actions' else 'ideas'} SET status='revise', feedback=? "
                       "WHERE id=? AND status='pending'", (text, rid)).rowcount
         kv(c, "editing", "")
-        return say("Got it, I'm revising that." if n else "That one is already decided.")
+        return say("Samajh gaya, badal raha hoon." if n else "Us par faisla ho chuka hai.")
+    link = re.search(r"github\.com/[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+", text)
+    if link and (m := REPO_RE.match("https://" + link[0].rstrip("."))):
+        name = f"{m[1]}/{m[2]}"
+        kv(c, "add:" + digest(name), name)
+        return say(f"{name} jodun?", [button("Haan, jodo", "add:" + digest(name))])
+    close = difflib.get_close_matches(cmd.lower(), list(COMMANDS), n=2, cutoff=0.5) if cmd.startswith("/") else []
+    if close:
+        return say("Kya matlab tha?", [button(x, "cmd:" + x) for x in close])
     say(HELP)
+
+
+def menu(c, data):
+    """Buttons that only look, or change your own lists. Nothing public happens here."""
+    kind, _, rest = data.partition(":")
+    if kind == "cmd" and rest in COMMANDS:
+        return command(c, rest) and None
+    if kind == "add" and kv(c, "add:" + rest):
+        return add(c, kv(c, "add:" + rest))
+    m = re.fullmatch(r"(\w+):(\d+)", rest)
+    if kind == "t" and m:
+        what, tid = m[1], int(m[2])
+        if what in ("retry", "drop"):
+            return unstick(c, "/" + what, tid)
+        if what == "why":
+            return say(kv(c, f"samjhao:{tid}") or "Iske liye samjhaane ko kuch save nahi hai.") and None
+        if what == "code":
+            return send_code(tid) and None
+    row = m and c.execute("SELECT name FROM repos WHERE rowid=?", (m[2],)).fetchone()
+    if kind == "p" and row:
+        if m[1] == "run":
+            return run_research(c, row["name"])
+        if m[1] == "del":
+            return say(f"{row['name']} hataun?", [button("Haan, hatao", f"p:yes:{m[2]}")]) and None
+        if m[1] == "yes":
+            return remove(c, row["name"])
+    return "Yeh button purana ho gaya."
+
+
+def send_code(tid):
+    f = core.DATA / "changes" / f"{tid}.diff"
+    return core.send_file(f.name, f.read_text()) if f.exists() else say("Is task ka koi code save nahi hai.")
+
+
+def add(c, name):
+    c.execute("INSERT INTO repos(name) VALUES(?) ON CONFLICT(name) DO UPDATE SET want_run=1", (name,))
+    kv(c, "off:" + name, "0")
+    kv(c, "prep:" + name, "1")
+    return f"{name} jud gaya. Kuch minute mein ideas aayenge, phir project install karke rakhunga taaki pehla badlav jaldi ho."
+
+
+def active(c):
+    return c.execute("SELECT rowid AS id, * FROM repos WHERE name NOT IN (SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1')").fetchall()
+
+
+def run_research(c, name):
+    n = c.execute("UPDATE repos SET want_run=1 WHERE (?='' OR name=? COLLATE NOCASE) AND name NOT IN (SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1')", (name, name)).rowcount
+    c.commit()
+    if not n:
+        return f"{name or 'Koi repo'} list mein nahi hai. Uska GitHub link bhej do."
+    return f"{name or f'{n} repo'} mein naye ideas dhundh raha hoon."
+
+
+def show_repos(c):
+    rows = active(c)
+    if not rows:
+        return say("Koi repo nahi juda. GitHub link bhej do.")
+    for r in rows:
+        say(r["name"], [button("Naye ideas", f"p:run:{r['id']}"), button("Hatao", f"p:del:{r['id']}")], sound=False)
+
+
+def show_ideas(c):
+    waiting = c.execute("SELECT * FROM ideas WHERE status='pending' ORDER BY id LIMIT 5").fetchall()
+    for row in waiting:
+        ideas.show(c, row, sound=False)
+    idle = [r for r in active(c) if r["name"] not in {w["repo"] for w in waiting}]
+    if idle or not waiting:
+        say("Naye ideas kahan dhundun?" if idle else "Koi idea pending nahi. Repo jodne ko GitHub link bhejo.",
+            [[button(r["name"], f"p:run:{r['id']}")] for r in idle] or None, sound=False)
+
+
+def show_work(c):
+    rows = c.execute("SELECT t.id, t.state, t.data, t.repo, i.body FROM tasks t JOIN ideas i ON i.id=t.idea "
+                     "WHERE t.state NOT IN ('dropped','merged','closed') ORDER BY t.id").fetchall()
+    for r in rows:
+        data, tid = json.loads(r["data"]), r["id"]
+        keys = []
+        if r["state"] == "failed" or (r["state"] == "live" and data.get("failed_in")):
+            keys.append(button("Dobara try", f"t:retry:{tid}"))
+        if r["state"] in ("failed", "queued", "waiting", "ask", "code"):
+            keys.append(button("Chhodo", f"t:drop:{tid}"))
+        if r["state"] == "live":
+            keys += [button("Samjhao", f"t:why:{tid}"), button("Code", f"t:code:{tid}")]
+        say(f"{json.loads(r['body'])['title']}\n{r['repo']} · {STATES.get(r['state'], r['state'])} {data.get('pr_url', '')}", keys or None, sound=False)
+    for a in c.execute("SELECT id FROM actions WHERE status='pending'").fetchall():
+        tasks.show_action(c, a["id"])
+    if not rows:
+        say("Abhi koi kaam nahi chal raha. /ideas bhejo.")
+    say(status(c))
 
 
 def decide(c, data):
@@ -132,13 +221,13 @@ def decide(c, data):
     table = "ideas" if m and m[1] in "are" else "actions"
     row = m and c.execute(f"SELECT * FROM {table} WHERE id=?", (m[2],)).fetchone()
     if not row or row["hash"] != m[3]:
-        return "This has changed since that message. Use the latest one."
+        return "Us message ke baad yeh badal chuka hai. Sabse naya wala use karo."
     if row["status"] != "pending":
-        return f"Already handled ({row['status']})."
+        return f"Yeh ho chuka hai ({row['status']})."
     key = m[1].lower()
     if key == "e":
         kv(c, "editing", f"{table}:{row['id']}")
-        return "What should change? Send it as a message."
+        return "Kya badalna hai? Message mein likh do."
     new = {"a": "approved", "y": "approved", "r": "rejected", "n": "reject"}[key]
     c.execute(f"UPDATE {table} SET status=? WHERE id=? AND status='pending'", (new, row["id"]))
     c.commit()
@@ -146,14 +235,14 @@ def decide(c, data):
         event(c, row["repo"], f"idea_{new}", f"idea {row['id']}", json.loads(row["body"])["title"])
         if new == "approved":
             tasks.create(c, row)
-    return "OK, doing it." if new == "approved" else "OK, dropped."
+    return "Theek, kar raha hoon." if new == "approved" else "Theek, chhod diya."
 
 
 def remove(c, name):
     """Forget a repo. A PR that is already open is still looked after, so nobody is left without an answer."""
     row = c.execute("SELECT name FROM repos WHERE name=? COLLATE NOCASE", (name,)).fetchone()
     if not row:
-        return "That repo isn't on the list. See /status."
+        return "Yeh repo list mein nahi hai. /repos dekho."
     name = row["name"]
     todo = [t for t in c.execute("SELECT id, state, data FROM tasks WHERE repo=? AND state NOT IN ('dropped','merged','closed')", (name,)).fetchall()]
     drop = [t for t in todo if not json.loads(t["data"]).get("pr")]
@@ -172,7 +261,7 @@ def remove(c, name):
     kept = len(todo) - len(drop)
     if not kept:
         tasks.forget_image(name)
-    return f"Removed {name}. Use /add to bring it back." + (f" I'll still look after its {kept} open PR." if kept else "")
+    return f"{name} hata diya. Wapas jodne ko uska link bhej do." + (f" Iske {kept} open PR par nazar rakhunga." if kept else "")
 
 
 def unstick(c, cmd, tid):
@@ -185,27 +274,30 @@ def unstick(c, cmd, tid):
         else:
             c.execute("UPDATE tasks SET state=? WHERE id=?", (back, tid))
         c.commit()
-        return f"Trying task {tid} again."
-    if cmd == "/drop" and row and row["state"] in ("failed", "queued", "waiting", "ask"):
+        return "Dobara try kar raha hoon."
+    if cmd == "/drop" and row and row["state"] in ("failed", "queued", "waiting", "ask", "code"):
+        if row["state"] == "code":
+            stop_worker()            # other work continues from its saved place within a minute
         c.execute("UPDATE tasks SET state='dropped' WHERE id=?", (tid,))
         c.commit()
-        return f"Dropped task {tid}."
-    return "That task can't be changed right now. See /status."
+        tasks.cleanup({"id": tid})
+        return "Chhod diya."
+    return "Is task ko abhi badal nahi sakte. /kaam dekho."
 
 
 def status(c):
-    out = ["STOPPED" if kv(c, "stopped") == "1" else "Running"]
-    for r in c.execute("SELECT * FROM repos WHERE name NOT IN (SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1')").fetchall():
+    out = ["RUKA HUA" if kv(c, "stopped") == "1" else "Chalu"]
+    for r in active(c):
         n = c.execute("SELECT count(*) n FROM ideas WHERE repo=? AND status='pending'", (r["name"],)).fetchone()["n"]
-        out.append(f"\n{r['name']}: {n} idea(s) waiting for you" + (", research queued" if r["want_run"] else ""))
+        out.append(f"\n{r['name']}: {n} idea(s) aapka intezaar mein" + (", research line mein" if r["want_run"] else ""))
         for t in c.execute("SELECT * FROM tasks WHERE repo=? AND state NOT IN ('dropped','merged','closed')", (r["name"],)):
             idea = json.loads(c.execute("SELECT body FROM ideas WHERE id=?", (t["idea"],)).fetchone()["body"])
-            out.append(f"  task {t['id']} [{t['state']}] {idea['title']} {json.loads(t['data']).get('pr_url', '')}")
+            out.append(f"  {idea['title']} - {STATES.get(t['state'], t['state'])} {json.loads(t['data']).get('pr_url', '')}")
     done = {r["state"]: r["n"] for r in c.execute("SELECT state, count(*) n FROM tasks GROUP BY state")}
     usd = c.execute("SELECT coalesce(sum(usd),0) s FROM runs WHERE created > datetime('now','-7 days')").fetchone()["s"]
     waiting = c.execute("SELECT count(*) n FROM actions WHERE status='pending'").fetchone()["n"]
-    out.append(f"\nWaiting for your tap: {waiting}\nMerged: {done.get('merged', 0)}, closed: {done.get('closed', 0)}")
-    return "\n".join(out + [f"AI use, last 7 days: about ${usd:.2f} at API prices"])
+    out.append(f"\nAapke tap ka intezaar: {waiting}\nMerge: {done.get('merged', 0)}, band: {done.get('closed', 0)}")
+    return "\n".join(out + [f"Pichhle 7 din ka Claude kharcha: ${usd:.2f} (API rate par)"])
 
 
 # ---------- jobs ----------
@@ -238,14 +330,14 @@ def complain(c, what, e):
     key = "err:" + digest(what + type(e).__name__)
     if time.time() - float(kv(c, key) or 0) > 6 * 3600:
         kv(c, key, time.time())
-        say(f"Problem with {what}: {cut(detail, 500) or type(e).__name__}")
+        say(f"Dikkat ({what}): {cut(detail, 500) or type(e).__name__}", sound=True)
 
 
 def run_actions(c):
     for a in c.execute("SELECT * FROM actions WHERE status='doing'").fetchall():
         c.execute("UPDATE actions SET status='pending' WHERE id=?", (a["id"],))
         c.commit()
-        tasks.show_action(c, a["id"], "I was interrupted while doing this. Check GitHub first, then tap again if it isn't there.\n\n")
+        tasks.show_action(c, a["id"], "Yeh karte waqt main ruk gaya tha. Pehle GitHub dekho, wahan na ho to dobara tap karo.\n\n")
     for a in c.execute("SELECT * FROM actions WHERE status IN ('approved','reject','revise') ORDER BY id").fetchall():
         try:
             if a["status"] == "approved":
@@ -266,7 +358,7 @@ def run_actions(c):
             detail = (e.stderr or "") if isinstance(e, subprocess.CalledProcessError) else str(e)
             c.execute("UPDATE actions SET status='pending' WHERE id=?", (a["id"],))
             c.commit()
-            tasks.show_action(c, a["id"], f"That didn't work: {cut(detail, 400) or type(e).__name__}\nTap again to retry.\n\n")
+            tasks.show_action(c, a["id"], f"Nahi ho paya: {cut(detail, 400) or type(e).__name__}\nDobara tap karke try karo.\n\n")
 
 
 def serve(c):
@@ -294,7 +386,7 @@ def work():
         new = e.until > float(kv(c, "paused_until") or 0) + 60
         kv(c, "paused_until", e.until)
         if new:
-            say(f"Waiting: {e}. Nothing is lost, I'll continue on {time.strftime('%A at %H:%M', time.localtime(e.until))}.")
+            say(f"Ruk raha hoon: {e}. Kuch kho nahi gaya, {time.strftime('%A %H:%M', time.localtime(e.until))} par aage badhunga.")
     except Exception as e:
         complain(c, "the worker", e)
     finally:
@@ -380,6 +472,10 @@ def listen():
         return time.sleep(5)
     subprocess.Popen(["caffeinate", "-s", "-w", str(os.getpid())])      # on power the Mac doesn't sleep while we run
     c, home = db(), Path(__file__).parent
+    try:
+        core.tg("setMyCommands", commands=[{"command": k[1:], "description": v} for k, v in COMMANDS.items()])
+    except RuntimeError:
+        traceback.print_exc()
     started = home.stat().st_ino
     while home.exists() and home.stat().st_ino == started:      # new code was put in place: leave, launchd starts it
         try:
@@ -420,10 +516,11 @@ def one_round(c, wait=0):
         c.execute("""UPDATE repos SET want_run=1 WHERE last_run < date('now','localtime')
                      AND name NOT IN (SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1')
                      AND name NOT IN (SELECT repo FROM ideas WHERE status IN ('pending','revise'))
-                     AND name NOT IN (SELECT repo FROM tasks WHERE state NOT IN ('dropped','merged','closed','failed'))""")
+                     AND name NOT IN (SELECT repo FROM tasks WHERE state NOT IN ('dropped','merged','closed','failed')
+                                      AND coalesce(json_extract(data,'$.stale'),0)=0)""")
         c.commit()
         if c.execute("SELECT 1 FROM tasks WHERE state NOT IN ('dropped','merged','closed')").fetchone():
-            say("Daily summary\n" + status(c))
+            say("Aaj ka haal\n" + status(c))
     log = core.DATA / "work.log"
     if log.exists() and log.stat().st_size > 5_000_000:
         log.unlink()

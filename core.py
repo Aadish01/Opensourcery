@@ -90,11 +90,39 @@ def tg(method, **params):
         raise RuntimeError(f"telegram {method}: {type(e).__name__}") from None
 
 
-def say(text, buttons=None):
-    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or ["(empty)"]
+def quiet_hours():
+    hour = time.localtime().tm_hour
+    return hour >= 23 or hour < 8
+
+
+def say(text, buttons=None, sound=None, urgent=False):
+    """Sound only when you are needed (a button to tap), and not from 23:00 to 08:00 unless it is urgent."""
+    loud = urgent or (bool(buttons) if sound is None else sound) and not quiet_hours()
+    rows = [] if not buttons else buttons if isinstance(buttons[0], list) else [buttons]
+    chunks = [text[i:i + 4000] for i in range(0, len(text), 4000)] or ["(khaali)"]
     for i, part in enumerate(chunks):
-        extra = {"reply_markup": {"inline_keyboard": [buttons]}} if buttons and i == len(chunks) - 1 else {}
-        tg("sendMessage", chat_id=OWNER_ID, text=part, link_preview_options={"is_disabled": True}, **extra)
+        extra = {} if loud else {"disable_notification": True}
+        if rows and i == len(chunks) - 1:
+            extra["reply_markup"] = {"inline_keyboard": rows}
+        sent = tg("sendMessage", chat_id=OWNER_ID, text=part, link_preview_options={"is_disabled": True}, **extra)
+    return (sent or {}).get("message_id")
+
+
+def button(text, data):
+    return {"text": text, "callback_data": data}
+
+
+def task_card(c, tid, title, line):
+    """One message per contribution that edits itself."""
+    text = f"🔨 {title}\n{line}"
+    try:
+        mid = kv(c, f"card:{tid}")
+        if mid:
+            return tg("editMessageText", chat_id=OWNER_ID, message_id=int(mid), text=text)
+        kv(c, f"card:{tid}", say(text, sound=False) or "")
+    except RuntimeError as e:
+        if "not modified" not in str(e):
+            traceback.print_exc()      # a missed progress update must never stop the work
 
 
 def now(c, text):
@@ -112,18 +140,18 @@ def card(c):
     step = json.loads(kv(c, "now") or "[]")
     paused = float(kv(c, "paused_until") or 0)
     if kv(c, "stopped") == "1":
-        head = "STOPPED, send /resume"
+        head = "ruka hua hai, /chalu bhejo"
     elif paused > time.time():
-        head = "Waiting for your AI limit until " + time.strftime("%a %H:%M", time.localtime(paused))
+        head = "AI limit ka intezaar, tab tak: " + time.strftime("%a %H:%M", time.localtime(paused))
     else:
-        head = f"{step[0]} ({int((time.time() - step[1]) / 60)} min)" if step else "Idle"
+        head = f"{step[0]} ({int((time.time() - step[1]) / 60)} min)" if step else "khaali"
     open_tasks = c.execute("SELECT t.id, t.state, t.repo, i.body FROM tasks t JOIN ideas i ON i.id=t.idea "
                            "WHERE t.state NOT IN ('dropped','merged','closed') ORDER BY t.id DESC LIMIT 5").fetchall()
     taps = c.execute("SELECT (SELECT count(*) FROM actions WHERE status='pending') + (SELECT count(*) FROM ideas WHERE status='pending') n").fetchone()["n"]
-    text = "\n".join([f"Alive {time.strftime('%H:%M')}", f"Now: {head}"]
+    text = "\n".join([f"Chalu hai {time.strftime('%H:%M')}", f"Abhi: {head}"]
                      + [f"- {r['repo'].split('/')[1]}: {cut(json.loads(r['body'])['title'], 60)} [{r['state']}]" for r in open_tasks]
-                     + [f"Waiting for your tap: {taps}",
-                        *[f"{co.title()} limit: " + (", ".join(f"{k} {v['pct']}%" for k, v in usage(c, co).items()) or "not read yet")
+                     + [f"Aapke tap ka intezaar: {taps}",
+                        *[f"{co.title()} limit: " + (", ".join(f"{k} {v['pct']}%" for k, v in usage(c, co).items()) or "abhi padhi nahi")
                           for co in COMPANIES]])
     try:
         mid = kv(c, "card")
@@ -280,7 +308,7 @@ def blocked(c, company, new_work=False):
     top = limits(c)[0 if new_work else 1]
     over = [w for w in usage(c, company).values() if w["pct"] >= top]
     if over:
-        return (f"{max(w['pct'] for w in over)}% of your {company.title()} limit is used", max(w["resets"] for w in over))
+        return (f"{company.title()} ki {max(w['pct'] for w in over)}% limit use ho chuki hai", max(w["resets"] for w in over))
     if company == "claude":
         spent = c.execute("SELECT coalesce(sum(usd),0) s FROM runs WHERE date(created,'localtime')=date('now','localtime')").fetchone()["s"]
         if spent >= DAILY_USD:
