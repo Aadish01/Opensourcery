@@ -412,6 +412,7 @@ def checks(c):
     """The script's own judgement: failed tests, skipped tests, reviewer blocks, rounds and the model order."""
     log = "ok 1 - a\nnot ok 2 - adds numbers\nFAIL: test_x (mod.Case)\ntest engine::draws ... FAILED\n--- FAIL: TestGo (0.01s)\n✖ opens (12.5ms)\n"
     assert tasks.failing(log) == {"adds numbers", "test_x (mod.Case)", "engine::draws", "TestGo", "opens"}, tasks.failing(log)
+    assert tasks.failing("FAILED (failures=2)\n") == set(), "a total is not a test name"
     for f in ("test_a.py", "a/tests/b.rs", "x.test.ts", "pkg/y_test.go", "src/FooTest.java"):
         assert tasks.TESTFILE.search(f), f
     assert not tasks.TESTFILE.search("src/contest.py") and not tasks.TESTFILE.search("src/latest/a.ts")
@@ -421,7 +422,7 @@ def checks(c):
     tasks.tgit = lambda t, *a: "D\0old_test.go\0M\0test_a.py\0" if "--name-status" in a else diff
     try:
         found = tasks.weakened({})
-        assert len(found) == 3 and "Deleted" in found[0] and "Changed or removed a check" in found[1] and "Skips" in found[2], found
+        assert len(found) == 3 and "hatayi" in found[0] and "check badla" in found[1] and "skip kiya" in found[2], found
     finally:
         tasks.tgit = real[0]
     tasks.close_box, tasks.ready = lambda t: None, lambda t, r: (True, "")

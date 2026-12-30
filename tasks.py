@@ -465,6 +465,10 @@ if the project has no lockfile.
         if ok:
             now(c, f"Running its own tests before changing anything, try {n} of 3 - {t['repo']}")
             ok, out = baseline(t, recipe)
+        # The install works and the same few named tests keep failing before we changed anything: they are the project's own.
+        # verify() compares every later failure with the untouched project, so they are named on the card and not counted.
+        if not ok and n > 1 and have and 0 < len(failing(out)) <= 5:
+            ok = True
         if ok:
             c.execute("UPDATE repos SET recipe=? WHERE name=?", (json.dumps(recipe), t["repo"]))
             kv(c, key, "")
@@ -519,27 +523,28 @@ def changed(t, base="refs/pilot/base"):
 def warnings(t, base="refs/pilot/base"):
     files = [l.split("\t") for l in tgit(t, "diff", "--cached", "--numstat", base).splitlines()]
     lines = sum(int(n) for f in files for n in f[:2] if n.isdigit())
-    w = [f"{len(files)} file(s), {lines} lines changed"]
+    w = [f"{len(files)} file, {lines} line badli"]
     risky = [f[2] for f in files if re.search(r"^\.github/|lock$|lock\.json$|\.min\.|setup\.py$|package\.json$|Dockerfile", f[2])]
-    return w + ([f"CHECK THESE: {', '.join(risky)}"] if risky else []) + (["CHECK: this is a big change"] if lines > 400 else [])
+    return w + ([f"INHE DEKHO: {', '.join(risky)}"] if risky else []) + (["DHYAN: bada badlav hai"] if lines > 400 else [])
 
 
 def weakened(t, base="refs/pilot/base"):
     """Tests deleted, skipped or loosened. AI often games tests, so this is shown to the reviewer and to you."""
-    out, f = [f"Deleted a test file: {f}" for how, f in changed(t, base) if how == "D" and TESTFILE.search(f)], ""
+    out, f = [f"Test file hatayi: {f}" for how, f in changed(t, base) if how == "D" and TESTFILE.search(f)], ""
     for line in tgit(t, "diff", "--cached", "--no-ext-diff", "--no-textconv", "-U0", base).splitlines():
         if line.startswith("+++ "):
             f = line[6:]
         elif line.startswith("+") and SKIPS.search(line) and (TESTFILE.search(f) or "#[ignore" in line):
-            out.append(f"Skips a test in {f}: {cut(line[1:].strip(), 80)}")
+            out.append(f"Test skip kiya, {f} mein: {cut(line[1:].strip(), 80)}")
         elif line.startswith("-") and not line.startswith("---") and TESTFILE.search(f) and CHECKS.search(line):
-            out.append(f"Changed or removed a check in {f}: {cut(line[1:].strip(), 80)}")
+            out.append(f"Test ka check badla ya hataya, {f} mein: {cut(line[1:].strip(), 80)}")
     return out[:5]
 
 
 def failing(out):
     """The names of the failed tests, as far as the log tells them."""
-    return {re.sub(r"\s+\(?[\d.]+ ?m?s\)?$|\s+#.*$", "", name).strip() for found in FAILED.findall(out) for name in found if name}
+    names = {re.sub(r"\s+\(?[\d.]+ ?m?s\)?$|\s+#.*$", "", name).strip() for found in FAILED.findall(out) for name in found if name}
+    return {n for n in names if not n.startswith("(")}       # "FAILED (failures=2)" is a total, not a test
 
 
 def base_copy(t, files=()):
@@ -575,12 +580,12 @@ def verify(t, recipe):
         return True, "", []
     ok, again = test(t, recipe)
     if ok:
-        return True, "", [f"A test failed once and passed the second time: {cut(', '.join(sorted(failing(out))) or 'name not read', 200)}"]
+        return True, "", [f"Ek test pehli baar fail hua, doosri baar paas: {cut(', '.join(sorted(failing(out))) or 'naam nahi padh paya', 200)}"]
     bad = failing(again)
     if bad and len(bad) <= 20:       # ponytail: the log keeps only the last failure lines, more than this can't be compared safely
         base_ok, before = on_base(t, recipe)
         if not base_ok and bad <= failing(before):
-            return True, "", [f"Fails without the change too, so not counted: {cut(', '.join(sorted(bad)), 200)}"]
+            return True, "", [f"Badlav ke bina bhi fail hota hai, isliye gina nahi: {cut(', '.join(sorted(bad)), 200)}"]
     return False, again, []
 
 
@@ -591,10 +596,10 @@ def unproven(t, recipe):
     tests = [f for how, f in changed(t) if how != "D" and TESTFILE.search(f)]
     if not tests:
         if "#[test]" in diff(t):
-            return ["The tests sit inside the source files, so I couldn't check that they fail without the fix."]
-        return ["No test shows the bug: no test file was changed."]
+            return ["Tests source files ke andar hain, isliye check nahi kar paya ki fix ke bina fail hote hain."]
+        return ["Bug dikhane wala koi test nahi: koi test file badli nahi."]
     ok, _ = on_base(t, recipe, tests)
-    return ["The new test also passes without the fix, so it doesn't prove the bug."] if ok else []
+    return ["Naya test fix ke bina bhi paas hota hai, yaani bug saabit nahi karta."] if ok else []
 
 
 def confirm(t, recipe, blockers, d):
@@ -734,7 +739,7 @@ blockers: real reasons not to open the PR, of two sorts only. wrong: the change 
 the idea; command is then one shell command, run in /src of a container with the project installed and no network, that
 exits with an error because of exactly this problem and would succeed once it is fixed; line is empty. unneeded or rule:
 line is one added line, copied exactly from the DIFF, that the idea doesn't need or that breaks a project rule; command
-is empty. Leave blockers empty if there is none. Whatever you suspect but cannot show this way goes into doubts, short.
+is empty. Leave blockers empty if there is none. Whatever you suspect but cannot show this way goes into doubts, short, in simple Hinglish.
 Also write the PR using the project's own template and commit style: short, plain, factual, linking the issue. Claim only
 what you verified. Everything that goes to GitHub is in English. before and after: one short plain sentence each, for a
 phone screen, in simple Hinglish (Hindi in Roman letters, technical words in English), on what a user of the project sees
@@ -765,7 +770,7 @@ def progress(c, t, n, text, s=None):
 PLAIN = ((r"Docker isn't running|Cannot connect", "Docker band hai. Docker Desktop kholo, phir Dobara try dabao."),
          (r"already closed", "Is idea wala issue band ho chuka hai."), (r"is assigned to", "Issue kisi aur ko assign hai."),
          (r"already fixes", "Koi aur isi cheez ka PR bana chuka hai."),
-         (r"no change was needed", "Code badalne ki zaroorat hi nahi nikli, problem shayad pehle se theek hai."),
+         (r"no change was made", "AI ne code nahi badla: ya problem pehle se theek hai, ya jaisa maanga gaya waisa ho nahi sakta."),
          (r"I stopped", "Dono models ne do-do baar try kiya (ya 45 min / $4 khatam), par kaam paas nahi hua."),
          (r"project's own tests", "Project ke apne tests humare container mein paas nahi hote, isliye badlav shuru hi nahi kiya."),
          (r"disclosure|co-author", "Is project ka AI rule aapke niyam ke saath nahi nibh sakta."),
@@ -807,8 +812,8 @@ def code(c, t):
                 progress(c, t, 2, "Code likh raha hoon" if s["level"] == 1 else "Bada model kaam sambhal raha hai", s)
                 failed = ""
                 try:
-                    session(c, t, recipe, "code" if s["level"] == 1 else "rescue", engineer_prompt(c, t, recipe, talk, s), DONE,
-                            budget=max(0.3, MOST_USD - s["usd"]), timeout=max(300, int(MINUTES * 60 - s["secs"])))
+                    s["said"] = session(c, t, recipe, "code" if s["level"] == 1 else "rescue", engineer_prompt(c, t, recipe, talk, s), DONE,
+                                        budget=max(0.3, MOST_USD - s["usd"]), timeout=max(300, int(MINUTES * 60 - s["secs"])))["summary"]
                     if s["writers"][-1:] != [models.LAST]:
                         s["writers"].append(models.LAST)
                 except RuntimeError as e:
@@ -820,7 +825,7 @@ def code(c, t):
                 keep_place(c, t)
             elif s["phase"] == "test":
                 if not diff(t).strip():
-                    raise RuntimeError("no change was needed, the problem may already be fixed")
+                    raise RuntimeError(f"no change was made. The writer said: {cut(s.get('said'), 400)}")
                 progress(c, t, 3, "Saare tests saaf container mein chala raha hoon", s)
                 ok, out, notes = verify(t, recipe)
                 if ok:
@@ -867,7 +872,7 @@ def code(c, t):
     task_card(c, t["id"], t["idea"]["title"], "✅ Taiyar. Neeche card dekho.")
     signed = ["PR kholo dabane se aapke naam par project ka DCO bhi sign hota hai."] if t["policy"].get("needs_signoff") else []
     offer(c, t["id"], "pr", "\n".join([f"TAIYAR - {t['repo']}: {r['pr_title']}", f"Pehle: {r['before']}", f"Ab: {r['after']}",
-          f"Tests paas, {'. '.join(notes)}." + (f" Yahan nahi chale: {cut('; '.join(recipe['left_out']), 200)}." if recipe.get("left_out") else "") + (" PR mein likha hai ki AI ne madad ki." if r["pr_disclosure"] or r["commit_disclosure"] else "")]
+          f"{'Baaki tests' if any('isliye gina nahi' in n for n in s['notes']) else 'Tests'} paas, {'. '.join(notes)}." + (f" Yahan nahi chale: {cut('; '.join(recipe['left_out']), 200)}." if recipe.get("left_out") else "") + (" PR mein likha hai ki AI ne madad ki." if r["pr_disclosure"] or r["commit_disclosure"] else "")]
           + signed + ([f"Pakka nahi: {cut('; '.join(doubts), 500)}"] if doubts else [])
           + (["Yeh project sirf insaan ki likhi description maanta hai. Description likho dabao aur 2-4 lines apne shabdon mein (English) bhejo."]
              if t["policy"].get("human_description") else []) + [f"Poora code: /code {t['id']}"]), sha=t["sha"], title=r["pr_title"], body=body, branch=t["branch"])
@@ -957,7 +962,7 @@ wrong or out of scope, say so politely and explain why instead. Replies are shor
 Never claim something you didn't do, and never deny or dodge a question about AI help: say {t.get('ai', 'Claude')} was used.
 You can run commands with the run tool. The full test suite is run again after you finish, and replies are only sent if it
 passes, so don't mention running or not running tests. commit_message: one short imperative line about the code change, public, or empty.
-note_to_owner: private, one short sentence on anything the author must check, or empty.
+note_to_owner: private, one short Hinglish sentence on anything the author must check, or empty.
 before and after: private, one short plain Hinglish sentence each on how behaviour changes. Empty if no code changed.
 samjhao: private, at most 3 short Hinglish lines on what you changed and why. Replies and commit_message are in English.
 {todo}
