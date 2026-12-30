@@ -83,8 +83,9 @@ def run_codex(c, model, effort, prompt, schema, cwd, edit, server, budget, timeo
     if answer is not None:
         return answer, 0, "", False
     errors = [line for line in p.stdout.splitlines() if re.search(r'"type":\s*"(error|turn\.failed)"', line)]
-    why = core.cut("\n".join(errors) or p.stderr or p.stdout, 400)
-    return None, 0, why, bool(re.search(r"usage limit|rate.?limit|quota", why, re.I))
+    why = "\n".join(errors) or p.stderr
+    # Only its own error messages: the other output quotes the project, which may talk about rate limits.
+    return None, 0, core.cut(why or p.stdout, 400), bool(re.search(r"usage limit|rate.?limit|quota", why, re.I))
 
 
 def run(c, model, effort, prompt, schema, cwd, edit=False, server=None, budget=1.0, timeout=1500):
