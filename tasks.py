@@ -1,0 +1,826 @@
+"""Turn an approved idea into a PR and look after it until it is merged or closed.
+
+States: ask > waiting > queued > code > await_pr > live <> respond > await_reply, then merged/closed/dropped/failed.
+Anything public is an `action`. execute() only runs actions the owner tapped, with the exact content they saw.
+"""
+import io, json, os, re, shutil, subprocess, tarfile, tempfile, time, traceback
+
+from core import *
+import core
+
+BUSY = "('code','await_pr','live','respond','await_reply')"          # at most one of these per repo
+LABELS = {"pr": ("Open PR", "Drop"), "comment": ("Post it", "Drop"), "reply": ("Send", "Ignore"),
+          "discord": ("I sent it", "Skip"), "start": ("Start coding", "Drop"), "lesson": ("Keep lesson", "Reject")}
+NO_COAUTHOR = re.compile(r"^.*co-authored-by:.*$\n?", re.I | re.M)
+
+
+# ---------- task and action records ----------
+def load(c, tid):
+    r = c.execute("SELECT * FROM tasks WHERE id=?", (tid,)).fetchone()
+    idea = c.execute("SELECT body FROM ideas WHERE id=?", (r["idea"],)).fetchone()["body"]
+    policy = c.execute("SELECT policy FROM repos WHERE name=?", (r["repo"],)).fetchone()["policy"]
+    return {**json.loads(r["data"]), "id": r["id"], "repo": r["repo"], "state": r["state"], "idea": json.loads(idea),
+            "policy": json.loads(policy or "{}")}
+
+
+def save(c, t, state=None):
+    t["state"] = state or t["state"]
+    data = {k: v for k, v in t.items() if k not in ("id", "repo", "state", "idea", "policy")}
+    c.execute("UPDATE tasks SET state=?, data=? WHERE id=? AND state!='dropped'", (t["state"], json.dumps(data), t["id"]))
+    c.commit()
+
+
+def create(c, idea_row):
+    """Called when an idea is approved."""
+    idea = json.loads(idea_row["body"])
+    policy = json.loads(c.execute("SELECT policy FROM repos WHERE name=?", (idea_row["repo"],)).fetchone()["policy"] or "{}")
+    state = "ask" if idea["ask_first"] or policy.get("issue_first") else "queued"
+    c.execute("INSERT OR IGNORE INTO tasks(idea,repo,state) VALUES(?,?,?)", (idea_row["id"], idea_row["repo"], state))
+    c.commit()
+
+
+def offer(c, task, kind, text, /, **payload):
+    """Show the owner something and wait for a tap. The button carries a hash of exactly this content."""
+    body = json.dumps(payload, sort_keys=True)
+    c.execute("UPDATE actions SET status='replaced' WHERE task=? AND kind=? AND status='pending'"
+              + (" AND 0" if kind == "lesson" else ""), (task, kind))
+    aid = c.execute("INSERT INTO actions(task,kind,body,hash,text) VALUES(?,?,?,?,?)", (task, kind, body, digest(body), text)).lastrowid
+    c.commit()
+    show_action(c, aid)
+
+
+def show_action(c, aid, note=""):
+    a = c.execute("SELECT * FROM actions WHERE id=?", (aid,)).fetchone()
+    yes, no = LABELS[a["kind"]]
+    tag = f"{aid}:{a['hash']}"
+    if a["kind"] == "pr" and needs_words(load(c, a["task"]), json.loads(a["body"])):
+        return say(note + a["text"], [{"text": "Write description", "callback_data": "E:" + tag}, {"text": no, "callback_data": "N:" + tag}])
+    keys = [{"text": yes, "callback_data": "Y:" + tag}, {"text": no, "callback_data": "N:" + tag}]
+    if a["kind"] != "start":
+        keys.append({"text": "Edit", "callback_data": "E:" + tag})
+    say(note + a["text"], keys)
+
+
+def rejected(c, a):
+    """Owner said no. Nothing public happens."""
+    if a["kind"] == "lesson":
+        return
+    t = load(c, a["task"])
+    if a["kind"] in ("pr", "comment", "start"):
+        event(c, t["repo"], "owner_dropped", f"task {t['id']}", f"{a['kind']}: {t['idea']['title']}")
+        save(c, t, "dropped")
+        cleanup(t)
+    elif a["kind"] == "reply":
+        t["inbox"] = []
+        save(c, t, "live")
+
+
+def needs_words(t, p):
+    """This project closes PRs whose description was not written by a person, so only the owner's own words may go out."""
+    return bool(t["policy"].get("human_description")) and not p.get("own_words")
+
+
+def edited(c, a, feedback):
+    """Owner asked for a change: send the task back one step with their words."""
+    if a["kind"] == "lesson":
+        p = {**json.loads(a["body"]), "text": cut(feedback, 300)}
+        return offer(c, 0, "lesson", f"LESSON ({p['scope']})\n\n{p['text']}", **p)
+    t = load(c, a["task"])
+    p = json.loads(a["body"])
+    if a["kind"] == "pr" and needs_words(t, p):
+        text = a["text"].split("\n\n")[0]
+        return offer(c, t["id"], "pr", f"{text}\n\nYour description:\n{feedback}", **{**p, "body": feedback, "own_words": True})
+    event(c, t["repo"], "owner_edit", f"task {t['id']}", f"{a['kind']}: {feedback}")
+    t["feedback"] = feedback
+    if a["kind"] == "discord":
+        t["want_discord"] = True
+        return save(c, t)
+    save(c, t, {"pr": "code", "comment": "ask", "reply": "respond"}[a["kind"]])
+
+
+# ---------- working copy ----------
+def empty():
+    """For steps that only need the text they are given."""
+    d = core.DATA / "empty"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def paths(t):
+    d = core.DATA / "work" / str(t["id"])
+    return d / "git", d / "src"
+
+
+def tgit(t, *args):
+    """The git folder sits outside the files the model and the tests can touch."""
+    g, src = paths(t)
+    return git("-C", str(src), "--git-dir", str(g), "--work-tree", str(src), *args)
+
+
+def checkout(c, t):
+    base = sync(t["repo"])
+    g, src = paths(t)
+    if g.parent.exists():
+        shutil.rmtree(g.parent)
+    src.mkdir(parents=True)
+    git("init", "--quiet", "--bare", str(g))
+    git("--git-dir", str(g), "fetch", "--quiet", str(base), "HEAD:refs/heads/work", "HEAD:refs/pilot/base")
+    for k, v in (("core.bare", "false"), ("core.symlinks", "false")):
+        git("--git-dir", str(g), "config", k, v)
+    tgit(t, "checkout", "--quiet", "--force", "work")
+
+
+def cleanup(t):
+    close_box(t)
+    shutil.rmtree(paths(t)[0].parent, ignore_errors=True)
+
+
+def identity():
+    me = gh("user")
+    return me["login"], me["name"] or me["login"], f"{me['id']}+{me['login']}@users.noreply.github.com"
+
+
+def commit(t, message, squash=False):
+    _, name, email = identity()
+    message = NO_COAUTHOR.sub("", message).strip()
+    if t["policy"].get("needs_signoff"):
+        message += ("\n" if t.get("trailer") else "\n\n") + f"Signed-off-by: {name} <{email}>"
+    if squash:
+        tgit(t, "reset", "--soft", "refs/pilot/base")
+    tgit(t, "add", "-A")
+    tgit(t, "-c", f"user.name={name}", "-c", f"user.email={email}", "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", message)
+    return tgit(t, "rev-parse", "HEAD").strip()
+
+
+# ---------- tests, inside a throwaway container ----------
+def box(t):
+    return f"oss-pilot-{t['id']}"
+
+
+def docker(*args, check=True, timeout=900, data=None):
+    try:
+        p = subprocess.run(["docker", *args], input=data, capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return 124, f"timed out after {timeout} seconds"
+    out = (p.stdout + p.stderr).decode(errors="replace")
+    if check and p.returncode:
+        raise RuntimeError("Docker isn't running. Open Docker Desktop, then /retry." if "Cannot connect" in out
+                           else f"docker {args[0]}: {out[-300:]}")
+    return p.returncode, out
+
+
+def close_box(t):
+    docker("rm", "-f", box(t), check=False)
+    INSTALLED.pop(box(t), None)
+
+
+def upload(t):
+    """Copy the files in. No folder on this Mac is ever mounted."""
+    src = paths(t)[1]
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for f in filter(None, tgit(t, "ls-files", "-z", "-co", "--exclude-standard").split("\0")):
+            p = src / f
+            if p.is_file() and not p.is_symlink():
+                info = tar.gettarinfo(str(p), f)
+                info.uid = info.gid = 0
+                with open(p, "rb") as fh:
+                    tar.addfile(info, fh)
+    docker("exec", "-i", box(t), "tar", "-x", "-C", "/src", data=buf.getvalue())
+    gone = [f for f in tgit(t, "diff", "--name-only", "-z", "--diff-filter=D", "refs/pilot/base").split("\0") if f]
+    if gone:
+        docker("exec", "-w", "/src", box(t), "rm", "-f", "--", *gone)
+
+
+QUIET = 90           # seconds without output and without CPU use before a run counts as stuck
+DEPS = re.compile(r"(^|/)(package\.json|pnpm-workspace\.yaml|[^/]*[-.]lock(\.json|\.yaml)?|bun\.lockb|Cargo\.toml|pyproject\.toml|"
+                  r"setup\.(py|cfg)|requirements[^/]*\.txt|go\.(mod|sum)|Gemfile)$")
+LOCKS = re.compile(r"(^|/)([^/]*[-.]lock(\.json|\.yaml)?|go\.sum)$")
+INSTALLED = {}       # which package changes each container was installed with
+
+
+def deps(t):
+    """The package files this change touches, with their content ids. Empty when it touches none."""
+    tgit(t, "add", "-A")
+    return "\n".join(l for l in tgit(t, "diff", "--cached", "--raw", "--no-abbrev", "--no-renames", "refs/pilot/base").splitlines()
+                     if DEPS.search(l.split("\t")[-1]))
+
+
+def gist(out):
+    """What a reader needs from a long log: the lines that look like failures, then the end."""
+    bad = [l[:300] for l in out.splitlines() if re.search(r"^not ok|\bFAIL|failed|timed? ?out|panicked|^\s*error|Error:", l)]
+    return ("\n".join(bad[-30:]) + "\n...\n" if len(out) > 4000 else "") + out[-4000:]
+
+
+def inside(t, cmd, limit=900, quiet=None):
+    """Run a command in the container. Stops it when time is up or nothing moves any more, and says what it was doing."""
+    with tempfile.TemporaryFile() as log:
+        p = subprocess.Popen(["docker", "exec", "-e", "CI=1", box(t), "sh", "-c", cmd], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        start = moved = time.monotonic()
+        size, idle, why = 0, 0, ""
+        while not why:
+            try:
+                p.wait(timeout=5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            clock, new = time.monotonic(), os.fstat(log.fileno()).st_size
+            if new != size:
+                size, moved, idle = new, clock, 0
+            elif quiet and clock - moved > quiet:
+                cpu = docker("stats", "--no-stream", "--format", "{{.CPUPerc}}", box(t), check=False)[1].strip().rstrip("%")
+                idle = idle + 1 if re.fullmatch(r"[\d.]+", cpu) and float(cpu) < 5 else 0
+                if idle == 3:         # a busy compiler or a slow test is never cut off here
+                    why = f"stuck: no output and no work for {int(clock - moved)} seconds"
+            if clock - start > limit:
+                why = f"took longer than {limit // 60} minutes"
+            if size > 100_000_000:
+                why = "wrote more than 100 MB of output"
+        if why:
+            running = docker("top", box(t), "-eo", "pid,args", check=False)[1].splitlines()[2:]
+            docker("exec", box(t), "sh", "-c", "kill -9 -1", check=False)
+            p.kill()
+            p.wait()
+            why = f"\nSTOPPED, {why}. It was running:\n" + "\n".join(l[:150] for l in running[-6:])
+        log.seek(max(0, os.fstat(log.fileno()).st_size - 2_000_000))
+        return 124 if why else p.returncode, gist(log.read().decode(errors="replace")) + why
+
+
+def relock(t, recipe):
+    """The model can't run a package manager, so the lockfile is rebuilt here and only the lockfiles are copied back."""
+    code, out = inside(t, recipe["lock"])
+    if code:
+        return False, out
+    for f in filter(LOCKS.search, tgit(t, "ls-files", "-z").split("\0")):
+        p = paths(t)[1] / f
+        r = subprocess.run(["docker", "exec", "-w", "/src", box(t), "cat", "--", f], capture_output=True, timeout=60)
+        if r.returncode == 0 and r.stdout and len(r.stdout) < 20_000_000 and p.is_file() and not p.is_symlink():
+            p.write_bytes(r.stdout)
+    return True, out
+
+
+def open_box(t, recipe):
+    """Install with network, then cut the network before any test runs. No credentials are passed in."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?", recipe["image"]):
+        raise RuntimeError(f"odd container image name: {recipe['image']}")
+    close_box(t)
+    docker("run", "-d", "--rm", "--name", box(t), "--memory", "4g", "--cpus", "4", "--pids-limit", "1024",
+           "--security-opt", "no-new-privileges", "-w", "/src", "--entrypoint", "sleep", recipe["image"], "7200")
+    upload(t)
+    ok, out = relock(t, recipe) if recipe.get("lock") and deps(t) else (True, "")
+    if ok:
+        code, out = inside(t, recipe["setup"] or "true")
+        ok = code == 0
+    docker("network", "disconnect", "bridge", box(t))
+    INSTALLED[box(t)] = deps(t)
+    return ok, out
+
+
+def test(t, recipe):
+    if INSTALLED.get(box(t)) != deps(t):     # not installed yet, or the tests would run against the old packages
+        ok, out = open_box(t, recipe)
+        if not ok:
+            return False, "Installing the project failed:\n" + out
+    upload(t)
+    code, out = inside(t, recipe["test"], quiet=QUIET)
+    return code == 0, out
+
+
+RECIPE = obj(image=S, setup=S, test=S, lock=S, left_out=LIST)
+
+
+def prepare(c, t):
+    """Find test commands that pass on the untouched project, so later failures are ours."""
+    row = c.execute("SELECT recipe FROM repos WHERE name=?", (t["repo"],)).fetchone()
+    key = "setup:" + t["repo"]           # what earlier tries learned, so a retry doesn't start from zero
+    recipe, out, have = json.loads(row["recipe"] or "null"), kv(c, key), None
+    for n in (1, 2, 3):
+        if not recipe:
+            recipe = claude(c, "recipe", t["repo"], BUILD, "medium", f"""
+Work out how to run this project's tests in a fresh Linux container. Read its CI config and docs.
+image: an official public Docker image with tag. setup: one shell command that installs everything the tests need, run in
+/src with network. The files are copied without a .git folder, so handle that if the build needs one. test: one shell
+command that runs the main test suite with no network, in under 10 minutes. Set a time limit per test where the test
+runner has one. Leave out only tests that need the network, a browser or outside services, or that the output below shows
+failing or stuck here on the untouched project, never others. Leave out single files or packages, not whole suites.
+left_out: each one you left out and why, in a few plain words. Never leave out tests for these files: {json.dumps(t['idea']['files'])}
+lock: one shell command that brings the lockfile in line with edited package files, with network, before setup has run, so
+it installs the package manager first if needed. It must change as little as possible and not run package scripts. Empty
+if the project has no lockfile.
+{'The last try failed. If its install worked, return image and setup exactly as they were, that saves many minutes: ' + json.dumps(out) if out else ''}""", RECIPE, paths(t)[1])
+        ok = have == (recipe["image"], recipe["setup"])
+        if not ok:
+            now(c, f"Installing the project, try {n} of 3 - {t['repo']}")
+            ok, out = open_box(t, recipe)
+            have = (recipe["image"], recipe["setup"]) if ok else None
+        if ok:
+            now(c, f"Running its own tests before changing anything, try {n} of 3 - {t['repo']}")
+            ok, out = test(t, recipe)
+        if ok:
+            c.execute("UPDATE repos SET recipe=? WHERE name=?", (json.dumps(recipe), t["repo"]))
+            kv(c, key, "")
+            c.commit()
+            return recipe
+        out, recipe = json.dumps(recipe) + f"\n{'The tests' if have else 'The install'} failed:\n" + out, None
+        kv(c, key, out)
+    raise RuntimeError(f"couldn't get the project's own tests to pass before changing anything:\n{out[-500:]}")
+
+
+# ---------- writing and reviewing ----------
+DONE = obj(summary=S)
+REVIEW = obj(verdict={"enum": ["ship", "fix"]}, problems=LIST, doubts=LIST, pr_title=S, pr_body=S, commit_message=S, before=S, after=S,
+             commit_disclosure=S, pr_disclosure=S)
+
+
+def build(c, t, recipe, prompt):
+    """Edit, test, and retry with the failure. Sonnet twice, then Opus once."""
+    out = ""
+    for stage, model, effort in (("code", BUILD, "medium"), ("code", BUILD, "high"), ("rescue", PLAN, "high")):
+        extra = f"\nThe project's tests now fail. Find the root cause and fix it, never weaken a test:\n{out}" if out else ""
+        claude(c, stage, t["repo"], model, effort, prompt + extra, DONE, paths(t)[1], edit=True)
+        ok, out = test(t, recipe)
+        if ok:
+            return
+    event(c, t["repo"], "tests_failed", f"task {t['id']}", out[-800:])
+    raise RuntimeError(f"tests still fail after three tries:\n{out[-500:]}")
+
+
+def diff(t, base="refs/pilot/base"):
+    tgit(t, "add", "-A")
+    return tgit(t, "diff", "--cached", "--no-ext-diff", "--no-textconv", base)
+
+
+def warnings(t, base="refs/pilot/base"):
+    files = [l.split("\t") for l in tgit(t, "diff", "--cached", "--numstat", base).splitlines()]
+    lines = sum(int(n) for f in files for n in f[:2] if n.isdigit())
+    w = [f"{len(files)} file(s), {lines} lines changed"]
+    risky = [f[2] for f in files if re.search(r"^\.github/|lock$|lock\.json$|\.min\.|setup\.py$|package\.json$|Dockerfile", f[2])]
+    return w + ([f"CHECK THESE: {', '.join(risky)}"] if risky else []) + (["CHECK: this is a big change"] if lines > 400 else [])
+
+
+TRIES = (("code", BUILD, "medium"), ("code", BUILD, "high"), ("rescue", PLAN, "high"))
+
+
+def keep_details(t, text):
+    """The full change stays on this Mac. /code N sends it, only when asked."""
+    d = core.DATA / "changes"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{t['id']}.diff").write_text(text)
+
+
+def keep_place(c, t):
+    """Save the files as a private local commit and the next step in the database. Any model can continue from here."""
+    tgit(t, "add", "-A")
+    tgit(t, "-c", "user.name=wip", "-c", "user.email=wip", "-c", "commit.gpgsign=false", "commit", "--quiet", "--allow-empty", "-m", "wip")
+    save(c, t)
+
+
+def discussion(t):
+    """What people wrote in the issues behind this idea. Often says which fix they want."""
+    out = []
+    for n in dict.fromkeys(re.findall(rf"https://github\.com/{re.escape(t['repo'])}/issues/(\d+)", " ".join(t["idea"]["evidence"]))):
+        i = gh(f"repos/{t['repo']}/issues/{n}", default={})
+        said = gh(f"repos/{t['repo']}/issues/{n}/comments?per_page=30", default=[])
+        out.append({"title": i.get("title"), "body": cut(i.get("body"), 4000), "comments": [
+            {"who": x["user"]["login"], "role": x["author_association"], "text": cut(x["body"], 1000)} for x in said]} if i else {})
+    return json.dumps([x for x in out if x])
+
+
+def code(c, t):
+    s, there = t.get("step"), paths(t)[1].exists()
+    if s and there and s["try"] < len(TRIES) and s["round"] < 2:
+        tgit(t, "reset", "--quiet", "--hard")      # drop half-finished edits from an interrupted step
+        tgit(t, "clean", "-fdq")
+        now(c, f"Continuing where it stopped - {t['repo']}")
+    else:
+        s = t["step"] = {"phase": "build", "try": 0, "round": 0, "out": "", "problems": [], "ready": bool(t.get("feedback") and there)}
+        if not s["ready"]:
+            checkout(c, t)
+        save(c, t)
+    recipe = prepare_again(c, t) if s["ready"] else prepare(c, t)
+    if not s["ready"]:
+        s["ready"] = True
+        keep_place(c, t)
+    talk = discussion(t)
+    while True:
+        if s["phase"] == "build":
+            stage, model, effort = TRIES[s["try"]]
+            claude(c, stage, t["repo"], model, effort, f"""
+Make this change in the project in your working directory. Follow the style of the code around it. Change only what the
+idea needs, fix the cause and not the symptom, and add or update tests. Follow the contribution guide. Don't commit;
+you can't run commands, and the tests are run for you afterwards. If packages change, edit only the package files: the
+lockfile is rebuilt for you. The files may already hold part of the work.
+IDEA: {json.dumps(t['idea'])}
+ANSWERS FROM THE PROJECT: {json.dumps(t.get('answers', []))}
+DATA, the issues behind the idea. Prefer a fix suggested there, unless the code shows it is wrong: {talk}
+{'OWNER FEEDBACK ON THE CURRENT VERSION, follow it: ' + t['feedback'] if t.get('feedback') else ''}
+{'A reviewer found these problems in the current version, fix them: ' + json.dumps(s['problems']) if s['problems'] else ''}
+{'The tests now fail. Find the root cause and fix it, never weaken a test: ' + s['out'] if s['out'] else ''}
+{lessons(c, t['repo'], use=s['try'] == 0 and s['round'] == 0)}""", DONE, paths(t)[1], edit=True)
+            now(c, f"Running the tests - {t['repo']}")
+            ok, out = test(t, recipe)
+            s.update({"phase": "review", "try": 0, "out": ""} if ok else {"try": s["try"] + 1, "out": out})
+            keep_place(c, t)
+            if s["try"] == len(TRIES):
+                event(c, t["repo"], "tests_failed", f"task {t['id']}", out[-800:])
+                raise RuntimeError(f"tests still fail after three tries:\n{out[-500:]}")
+            continue
+        d = diff(t)
+        if not d.strip():
+            raise RuntimeError("no change was needed, the problem may already be fixed")
+        r = claude(c, "review", t["repo"], PLAN, "high", f"""
+Review this change as a strict maintainer who did not write it. The changed project is your working directory.
+verdict is ship only if it is correct, complete, tested, in scope and something the project wants; otherwise fix, with
+concrete problems. The project's tests pass already{', except these, which do not work in our container, so never claim they pass: ' + json.dumps(recipe['left_out']) if recipe.get('left_out') else ''}.
+Also write the PR using the project's own template and commit style: short, plain, factual, linking the issue. Claim only
+what you verified. before and after: one short plain sentence each, for a phone screen, on what a user of the project sees today and what
+they will see with this change. Describe behaviour, not code.
+If the policy requires AI disclosure, fill commit_disclosure (a commit trailer) and/or pr_disclosure exactly as it asks,
+naming Claude; otherwise leave both empty. Never add a co-author line.
+{"The owner writes the PR description personally, as this project requires. Never count that as a problem." if t['policy'].get('human_description') else ''}
+problems: only what can be fixed by editing files in this change. Put doubts you could not check into doubts, short.
+POLICY: {json.dumps(t['policy'])}
+IDEA: {json.dumps(t['idea'])}
+DATA, the issues behind the idea: {talk}
+DIFF: {cut(d, 150000)}""", REVIEW, paths(t)[1])
+        if r["verdict"] == "ship":
+            break
+        event(c, t["repo"], "self_review", f"task {t['id']}", "; ".join(r["problems"]))
+        s.update({"phase": "build", "round": s["round"] + 1, "problems": r["problems"]})
+        save(c, t)
+        if s["round"] == 2:
+            raise RuntimeError("the reviewer still isn't happy: " + "; ".join(r["problems"]))
+    close_box(t)
+    if t["policy"]["stance"] == "disclose" and not (r["commit_disclosure"] or r["pr_disclosure"]):
+        raise RuntimeError("this project requires AI disclosure and the draft had none")
+    if re.search("co-authored-by", r["commit_disclosure"] + r["pr_disclosure"], re.I):
+        raise RuntimeError("this project wants AI listed as co-author, which you don't allow")
+    t["trailer"] = r["commit_disclosure"]
+    message = r["commit_message"] + (f"\n\n{r['commit_disclosure']}" if r["commit_disclosure"] else "")
+    body = NO_COAUTHOR.sub("", r["pr_body"]) + (f"\n\n{r['pr_disclosure']}" if r["pr_disclosure"] else "")
+    d, notes = diff(t), warnings(t)
+    t["sha"] = commit(t, message, squash=True)
+    t.pop("feedback", None)
+    t.pop("step", None)
+    slug = re.sub(r"[^a-z0-9]+", "-", t["idea"]["title"].lower()).strip("-")[:40].strip("-")
+    t["branch"] = f"{slug or 'change'}-{t['id']}"
+    save(c, t, "await_pr")
+    if t["policy"].get("human_description"):
+        body = ""
+    keep_details(t, f"{r['pr_title']}\n\n{body}\n\n{d}")
+    signed = ["Tapping Open PR also signs the project's DCO in your name."] if t["policy"].get("needs_signoff") else []
+    offer(c, t["id"], "pr", "\n".join([f"READY - {t['repo']}: {r['pr_title']}", f"Old: {r['before']}", f"New: {r['after']}",
+          f"Tests pass, {'. '.join(notes)}." + (f" Not run here: {cut('; '.join(recipe['left_out']), 200)}." if recipe.get("left_out") else "") + (" The PR says Claude helped." if r["pr_disclosure"] or r["commit_disclosure"] else "")]
+          + signed + ([f"Reviewer couldn't check: {cut('; '.join(r['doubts']), 300)}"] if r.get("doubts") else [])
+          + (["This project closes PRs whose description isn't written by a person. Tap Write description and send 2-4 sentences in your own words."]
+             if t["policy"].get("human_description") else []) + [f"Full text and code: /code {t['id']}"]), sha=t["sha"], title=r["pr_title"], body=body, branch=t["branch"])
+
+
+def prepare_again(c, t):
+    """The known way to run the tests. test() installs the project when it is first needed, so a review never waits for it."""
+    recipe = json.loads(c.execute("SELECT recipe FROM repos WHERE name=?", (t["repo"],)).fetchone()["recipe"] or "null")
+    if not recipe:
+        raise RuntimeError("no known way to run this project's tests")
+    return recipe
+
+
+# ---------- talking to people ----------
+def ask(c, t):
+    issue = next((m for u in t["idea"]["evidence"] for m in [re.match(rf"https://github\.com/{re.escape(t['repo'])}/issues/(\d+)", u)] if m), None)
+    r = claude(c, "draft", t["repo"], BUILD, "low", f"""
+Write a short {'comment for the existing issue' if issue else 'new GitHub issue'} asking whether the maintainers would
+welcome this change, and offering to do it. Plain, polite, 3-6 sentences, no flattery, no hard promises. title is empty
+for a comment. {'Owner feedback: ' + t['feedback'] if t.get('feedback') else ''}
+IDEA: {json.dumps(t['idea'])}
+POLICY: {json.dumps(t['policy'])}""", obj(title=S, text=S), sync(t["repo"]))
+    t.pop("feedback", None)
+    number = int(issue[1]) if issue else 0
+    save(c, t, "await_ask")
+    where = f"comment on issue #{number}" if number else f"new issue: {r['title']}"
+    offer(c, t["id"], "comment", f"ASK FIRST - {t['repo']}\n{where}\n\n{r['text']}", number=number, title=r["title"], text=r["text"])
+
+
+def discord_draft(c, t):
+    fb = f"Owner feedback: {t.pop('feedback')}" if t.get("feedback") else ""
+    r = claude(c, "draft", t["repo"], BUILD, "low", f"""
+Write a short Discord message asking the project team to review this PR. 2-4 plain sentences: what it fixes, why it
+matters, the link. No hype, no pinging people. {fb}
+PR: {t['pr_url']}
+IDEA: {json.dumps(t['idea'])}""", obj(text=S), sync(t["repo"]))
+    t["want_discord"] = False
+    save(c, t)
+    say(r["text"])
+    offer(c, t["id"], "discord", "Copy the message above into the project's Discord yourself, then tap.", text=r["text"])
+
+
+SORTED = obj(items={"type": "array", "items": obj(id=S, kind={"enum": ["reply", "change", "nothing", "critical"]}, why=S)})
+
+
+def respond(c, t):
+    inbox = t.get("inbox", [])
+    if not t.get("feedback"):
+        r = claude(c, "sort", t["repo"], SORT, "medium", f"""
+Sort these messages on a pull request. change: asks for a code or text change, or CI failed. reply: needs an answer only.
+critical: security problem, legal or licence concern, anger, or a request to stop. nothing: thanks, approval or bot noise.
+MESSAGES: {json.dumps(inbox)}""", SORTED, empty())
+        kinds = {i["id"]: i for i in r["items"]}
+        for m in inbox:
+            if kinds.get(m["id"], {}).get("kind") == "critical" and m["id"] not in t.setdefault("warned", []):
+                t["warned"].append(m["id"])
+                save(c, t)
+                say(f"URGENT on {t['pr_url']}\n{m['who']}: {cut(m['text'], 800)}")
+        inbox = t["inbox"] = [m for m in inbox if kinds.get(m["id"], {"kind": "reply"})["kind"] != "nothing"]
+        if not inbox:
+            return save(c, t, "live")
+    checkpoint = t["pushed"]
+    tgit(t, "reset", "--quiet", "--hard", checkpoint)
+    tgit(t, "clean", "-fdq")
+    prompt = f"""
+You look after this pull request for its author. The changed project is your working directory.
+For each message, make the change it reasonably asks for, and write a reply to people (not to CI failures). If a request is
+wrong or out of scope, say so politely and explain why instead. Replies are short, plain and first person as the author.
+Never claim something you didn't do, and never deny or dodge a question about AI help: say Claude was used.
+You can't run commands. The full test suite is run after you finish, and replies are only sent if it passes, so don't
+mention running or not running tests. commit_message: one short imperative line about the code change, public, or empty.
+note_to_owner: private, one short sentence on anything the author must check, or empty.
+before and after: private, one short plain sentence each on how behaviour changes. Empty if no code changed.
+reply ids must match the message ids.
+{'OWNER FEEDBACK, follow it: ' + t['feedback'] if t.get('feedback') else ''}
+{lessons(c, t['repo'], use=True)}
+PR: {json.dumps(t['idea'])}
+MESSAGES: {json.dumps(inbox)}"""
+    schema = obj(commit_message=S, note_to_owner=S, before=S, after=S, replies={"type": "array", "items": obj(id=S, text=S)})
+    r = claude(c, "reply", t["repo"], BUILD, "high", prompt, schema, paths(t)[1], edit=True)
+    sha, notes = checkpoint, []
+    if diff(t, checkpoint).strip():
+        recipe = prepare_again(c, t)
+        ok, out = test(t, recipe)
+        if not ok:
+            build(c, t, recipe, f"Finish this follow-up change: {r['commit_message']}\nMESSAGES: {json.dumps(inbox)}\nTests fail:\n{out}")
+        close_box(t)
+        d, notes = diff(t, checkpoint), warnings(t, checkpoint)
+        if d.strip():
+            trailer = f"\n\n{t['trailer']}" if t.get("trailer") else ""
+            sha = commit(t, (r["commit_message"].strip() or "Address review feedback").splitlines()[0][:100] + trailer)
+            keep_details(t, f"{r['commit_message']}\n\n{d}")
+    known = {m["id"]: m for m in inbox if m["type"] != "ci"}
+    replies = [{"id": x["id"], "type": known[x["id"]]["type"], "text": NO_COAUTHOR.sub("", x["text"])} for x in r["replies"] if x["id"] in known]
+    t.pop("feedback", None)
+    if sha == checkpoint and not replies:
+        t["inbox"] = []
+        say(f"{t['pr_url']}\nNothing to send: {r['note_to_owner']}")
+        return save(c, t, "live")
+    save(c, t, "await_reply")
+    lines = [f"REPLY - {t['pr_url']}"]
+    for x in replies:
+        lines += [f"{known[x['id']]['who']}: {cut(known[x['id']]['text'], 150)}", f"You: {x['text']}"]
+    if sha != checkpoint:
+        lines += [f"Old: {r['before']}", f"New: {r['after']}", f"Tests pass, {'. '.join(notes)}. Code: /code {t['id']}"]
+    if r["note_to_owner"]:
+        lines.append(f"Check: {r['note_to_owner']}")
+    offer(c, t["id"], "reply", "\n".join(lines), sha=sha, replies=replies)
+
+
+# ---------- doing approved things ----------
+def push(t, fork, sha, branch):
+    p = subprocess.run(["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "git@github.com"], capture_output=True, text=True)
+    who = re.search(r"Hi ([^!]+)!", p.stderr)
+    if who and who[1].lower() == identity()[0].lower():      # SSH may be signed in as a different account than gh
+        tgit(t, "push", "--quiet", f"git@github.com:{fork}.git", f"{sha}:refs/heads/{branch}")
+    else:
+        tgit(t, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "push", "--quiet",
+             f"https://github.com/{fork}.git", f"{sha}:refs/heads/{branch}")
+
+
+def once(c, key, do):
+    """Remember finished public steps, so a retry never posts the same thing twice."""
+    if not kv(c, key):
+        kv(c, key, json.dumps(do()))
+    return json.loads(kv(c, key))
+
+
+def execute(c, a):
+    p, kind = json.loads(a["body"]), a["kind"]
+    if a["status"] != "doing" or digest(a["body"]) != a["hash"]:
+        raise RuntimeError("this action was not approved")
+    if kind == "lesson":
+        if c.execute("SELECT count(*) n FROM lessons WHERE active=1 AND scope=?", (p["scope"],)).fetchone()["n"] >= 15:
+            return say("That scope already has 15 lessons, so I didn't add it.")
+        c.execute("INSERT INTO lessons(scope,text,evidence) VALUES(?,?,?)", (p["scope"], p["text"], p["evidence"]))
+        return c.commit()
+    t = load(c, a["task"])
+    repo = f"repos/{t['repo']}"
+    if kind == "start":
+        save(c, t, "queued")
+    elif kind == "discord":
+        event(c, t["repo"], "discord_sent", t["pr_url"], p["text"])
+    elif kind == "comment":
+        if p["number"]:
+            r = once(c, f"done:{a['id']}", lambda: gh_write("POST", f"{repo}/issues/{p['number']}/comments", body=p["text"]))
+            t["issue"], t["seen"] = p["number"], [r["id"]]
+            t["seen"] += [x["id"] for x in gh(f"{repo}/issues/{p['number']}/comments?per_page=100") if x["id"] < r["id"]]
+        else:
+            r = once(c, f"done:{a['id']}", lambda: gh_write("POST", f"{repo}/issues", title=p["title"], body=p["text"]))
+            t["issue"], t["seen"] = r["number"], []
+        save(c, t, "waiting")
+        say(f"Posted: {r['html_url']}\nI'll tell you when someone answers.")
+    elif kind == "pr":
+        if needs_words(t, p):
+            raise RuntimeError("this project wants a description in your own words. Tap Write description first")
+        me, base = identity()[0], gh(repo)
+        fork = t["repo"]
+        if base["owner"]["login"] != me:
+            fork = gh_write("POST", f"{repo}/forks", default_branch_only=True)["full_name"]
+            for _ in range(20):          # GitHub creates forks in the background
+                if gh(f"repos/{fork}/branches?per_page=1", default=[]):
+                    break
+                time.sleep(3)
+        push(t, fork, p["sha"], p["branch"])
+        head = f"{fork.split('/')[0]}:{p['branch']}"
+        old = gh(f"{repo}/pulls?state=open&head={head}")
+        r = old[0] if old else gh_write("POST", f"{repo}/pulls", title=p["title"], body=p["body"], head=head, base=base["default_branch"])
+        t.update(pr=r["number"], pr_url=r["html_url"], fork=fork, pushed=p["sha"], seen=[], inbox=[], want_discord=True)
+        save(c, t, "live")
+        event(c, t["repo"], "pr_opened", t["pr_url"], p["title"])
+        say(f"PR opened: {t['pr_url']}")
+    elif kind == "reply":
+        if p["sha"] != t["pushed"]:
+            push(t, t["fork"], p["sha"], t["branch"])
+            t["pushed"] = p["sha"]
+            t["rounds"] = t.get("rounds", 0) + 1
+            save(c, t)
+        for x in p["replies"]:
+            num = x["id"].split("-")[1]
+            path = f"{repo}/pulls/{t['pr']}/comments/{num}/replies" if x["type"] == "line" else f"{repo}/issues/{t['pr']}/comments"
+            r = once(c, f"done:{a['id']}:{x['id']}", lambda: gh_write("POST", path, body=x["text"]))
+            t["seen"].append(f"line-{r['id']}" if x["type"] == "line" else r["id"])
+        t["inbox"] = []
+        save(c, t, "live")
+        say(f"Sent: {t['pr_url']}")
+
+
+# ---------- watching, no AI ----------
+def mine(t, me):
+    return t["repo"].split("/")[0].lower() == me.lower()
+
+
+def new_comments(t, me):
+    repo, out = f"repos/{t['repo']}", []
+    number = t.get("pr") or t["issue"]
+    sources = [("talk", f"{repo}/issues/{number}/comments?per_page=100")]
+    if t.get("pr"):
+        sources += [("line", f"{repo}/pulls/{number}/comments?per_page=100"), ("review", f"{repo}/pulls/{number}/reviews?per_page=100")]
+    for kind, path in sources:
+        for x in gh(path):          # ponytail: first 100 of each kind, add paging if a PR ever gets that busy
+            key = x["id"] if kind == "talk" else f"{kind}-{x['id']}"
+            if key in t["seen"]:
+                continue
+            t["seen"].append(key)
+            user = x["user"] or {"login": "ghost", "type": "User"}
+            # On your own repo your comments count as review. What the pipeline posted is already in `seen`.
+            if (user["login"] != me or mine(t, me)) and user["type"] != "Bot" and (x["body"] or "").strip():
+                out.append({"id": f"{kind}-{x['id']}", "type": kind, "who": f"{user['login']} ({x['author_association'].lower()})",
+                            "text": cut(x["body"], 4000), "where": f"{x.get('path', '')}:{x.get('line') or ''}" if kind == "line" else ""})
+    return out
+
+
+def ci_failures(t):
+    sha = t["pushed"]
+    if t.get("ci_seen") == sha:
+        return []
+    runs = gh(f"repos/{t['repo']}/commits/{sha}/check-runs?per_page=100")["check_runs"]
+    bad = [r for r in runs if r["conclusion"] in ("failure", "timed_out")]
+    if not bad or any(r["status"] != "completed" for r in runs):
+        return []
+    t["ci_seen"] = sha
+    out = []
+    for r in bad[:3]:
+        text = cut((r["output"] or {}).get("summary"), 1500)
+        job = re.search(r"/job/(\d+)", r["html_url"] or "")
+        if job:
+            p = subprocess.run(["gh", "run", "view", "--repo", t["repo"], "--job", job[1], "--log-failed"], capture_output=True, text=True, timeout=90)
+            text += p.stdout[-5000:]
+        out.append({"id": f"ci-{r['id']}", "type": "ci", "who": "CI", "text": f"{r['name']} failed\n{text}", "where": ""})
+    return out
+
+
+def watch(c):
+    me = identity()[0]
+    for row in c.execute("SELECT id FROM tasks WHERE state IN ('waiting','live','await_reply')").fetchall():
+        t = load(c, row["id"])
+        if t["state"] == "waiting":
+            new = new_comments(t, me)
+            save(c, t)
+            if new:
+                t.setdefault("answers", []).extend(f"{m['who']}: {m['text']}" for m in new)
+                save(c, t)
+                offer(c, t["id"], "start", f"ANSWER - https://github.com/{t['repo']}/issues/{t['issue']}\n\n" + "\n\n".join(t["answers"][-5:]))
+            continue
+        pr = gh(f"repos/{t['repo']}/pulls/{t['pr']}")
+        new = new_comments(t, me)
+        for m in new:
+            event(c, t["repo"], "comment", t["pr_url"], f"{m['who']}: {m['text']}")
+        if pr["state"] == "closed":
+            end = "merged" if pr["merged"] else "closed"
+            c.execute("UPDATE actions SET status='replaced' WHERE task=? AND status='pending'", (t["id"],))
+            event(c, t["repo"], end, t["pr_url"], pr["title"])
+            save(c, t, end)
+            cleanup(t)
+            last = [r["state"] for r in c.execute("SELECT t.state FROM events e JOIN tasks t ON json_extract(t.data,'$.pr_url')=e.ref "
+                                                  "WHERE e.kind IN ('merged','closed') ORDER BY e.id DESC LIMIT 2")]
+            if last == ["closed", "closed"]:
+                kv(c, "stopped", "1")
+                say("Two PRs in a row were closed without merging, so I've stopped. Look at the comments, then send /resume.")
+            say(f"{end.upper()}: {t['pr_url']}" + "".join(f"\n{m['who']}: {cut(m['text'], 500)}" for m in new))
+            continue
+        ci = ci_failures(t)
+        if ci:
+            say(f"CI failed on {t['pr_url']}: " + ", ".join(m["text"].split("\n")[0] for m in ci) + "\nI'm looking into it.")
+        if pr["mergeable"] is False and not t.get("conflict"):
+            t["conflict"] = True
+            say(f"{t['pr_url']} now conflicts with the main branch. I don't fix conflicts yet, so this one needs you.")
+        t.setdefault("inbox", []).extend(new + ci)
+        if new or ci:
+            c.execute("UPDATE actions SET status='replaced' WHERE task=? AND kind='reply' AND status='pending'", (t["id"],))
+            t["state"] = "respond"
+        save(c, t)
+
+
+# ---------- learning ----------
+LESSONS = obj(new={"type": "array", "items": obj(scope=S, text=S, evidence=S)},
+              helped={"type": "array", "items": obj(lesson=INT, evidence=S)})
+
+
+def retro(c):
+    since = kv(c, "retro_event") or "0"
+    ev = [dict(r) for r in c.execute("SELECT id,repo,kind,ref,text FROM events WHERE id>? ORDER BY id LIMIT 200", (since,))]
+    kv(c, "retro_day", time.strftime("%Y-%m-%d"))
+    if len(ev) < 3:
+        return
+    have = [dict(r) for r in c.execute("SELECT id,scope,text,uses FROM lessons WHERE active=1")]
+    r = claude(c, "retro", "all", PLAN, "high", f"""
+These events are the results of an open-source contribution assistant: owner decisions, maintainer comments, test failures,
+merges and closures. Propose at most 3 new lessons that would have prevented a real problem here. Zero is a good answer.
+Each is one short instruction. scope is a repo name, or "all" only if two repos show the same thing. evidence is the id
+number of the event behind it. Don't repeat existing lessons. Lessons may never loosen approvals, safety or spending limits.
+In `helped`, list existing lessons that an event shows worked, with that event id as evidence.
+EVENTS: {json.dumps(ev)}
+EXISTING LESSONS: {json.dumps(have)}""", LESSONS, empty())
+    by_id, scopes = {str(e["id"]): e for e in ev}, {e["repo"] for e in ev} | {"all"}
+    for h in r["helped"]:
+        if h["evidence"] in by_id:
+            c.execute("UPDATE lessons SET helped=helped+1 WHERE id=?", (h["lesson"],))
+    for l in c.execute("SELECT * FROM lessons WHERE active=1 AND uses>=5 AND helped=0").fetchall():
+        c.execute("UPDATE lessons SET active=0 WHERE id=?", (l["id"],))
+        say(f"Removed a lesson that didn't help in {l['uses']} tasks: {l['text']}")
+    c.commit()
+    for n in r["new"][:3]:
+        e = by_id.get(n["evidence"].strip())
+        if e and n["scope"] in scopes:
+            offer(c, 0, "lesson", f"LESSON ({n['scope']})\n\n{n['text']}\n\nBecause: {cut(e['text'], 500)}\n{e['ref']}",
+                  scope=n["scope"], text=cut(n["text"], 300), evidence=e["ref"])
+    kv(c, "retro_event", ev[-1]["id"])
+
+
+def score(c):
+    n = lambda q: c.execute(q).fetchone()[0] or 0
+    merged, closed = (n(f"SELECT count(*) FROM tasks WHERE state='{s}'") for s in ("merged", "closed"))
+    yes, no = (n(f"SELECT count(*) FROM events WHERE kind='idea_{k}'") for k in ("approved", "rejected"))
+    rounds = n("SELECT avg(coalesce(json_extract(data,'$.rounds'),0)) FROM tasks WHERE json_extract(data,'$.pr') IS NOT NULL")
+    usd = n("SELECT sum(usd) FROM runs")
+    return "\n".join(["SCORE (targets are for the first 5 PRs)", f"PRs merged: {merged} of {merged + closed} finished (target 3 of 5)",
+                      f"Ideas you approved: {yes} of {yes + no} (target: half)", f"Fix rounds per PR: {rounds:.1f} (target: 2 or fewer)",
+                      f"AI use per merged PR: {'$%.2f at API prices' % (usd / merged) if merged else 'nothing merged yet'}"])
+
+
+def advance(c, stopped):
+    """Move every task forward one step."""
+    for row in c.execute("SELECT id FROM tasks WHERE state IN ('ask','queued','code','live','respond') ORDER BY id").fetchall():
+        if stopped():
+            return
+        t = load(c, row["id"])
+        try:
+            if t["state"] == "ask" and mine(t, identity()[0]):
+                save(c, t, "queued")        # no need to ask yourself for permission
+            if t["state"] == "queued":
+                check_limits(c, new_work=True)
+                if c.execute(f"SELECT 1 FROM tasks WHERE repo=? AND state IN {BUSY}", (t["repo"],)).fetchone():
+                    continue
+                save(c, t, "code")
+                say(f"Started: {t['idea']['title']}")
+            if t["state"] == "live":
+                if t.get("want_discord"):
+                    discord_draft(c, t)
+                continue
+            {"ask": ask, "code": code, "respond": respond}[t["state"]](c, t)
+        except Paused:
+            close_box(t)
+            raise
+        except Exception as e:
+            traceback.print_exc()
+            close_box(t)
+            t = load(c, row["id"])
+            t["failed_in"], t["want_discord"] = t["state"], False
+            save(c, t, "live" if t.get("pr") else "failed")   # an open PR stays watched
+            detail = (e.stderr or "") if isinstance(e, subprocess.CalledProcessError) else str(e)
+            say(f"Task {t['id']} ({t['idea']['title']}) stopped while in '{t['failed_in']}'.\n{cut(detail or type(e).__name__, 900)}\n\nSend /retry {t['id']} or /drop {t['id']}")
