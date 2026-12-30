@@ -1,6 +1,7 @@
 """Six small projects with a trap each, solved by the real models in real containers. GitHub and Telegram are fake.
 
 trials.py [engineer model] [trial name ...]      uses your Claude and Codex limits; default: the model that starts the pool
+trials.py review [review model]                  12 finished changes, half with a planted bug: what does the reviewer block?
 """
 import json, shutil, subprocess, sys, time
 from pathlib import Path
@@ -48,11 +49,6 @@ def run(name, engineer, home):
     core.DATA = home / name
     core.DATA.mkdir(parents=True)
     up = core.DATA / "upstream"
-    up.mkdir()
-    for f, text in {**files, "README.md": f"# {name}\n\nRun the tests with `python -m unittest`.\n"}.items():
-        (up / f).write_text(text)
-    for a in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "start"]):
-        subprocess.run(["git", "-C", str(up), "-c", "user.name=a", "-c", "user.email=a@b", *a], check=True, capture_output=True)
     sent = []
     core.tg = lambda method, **p: sent.append(p.get("text", "")) or {}
     tasks.sync = lambda n: up
@@ -60,14 +56,9 @@ def run(name, engineer, home):
                                            {"state": "open", "assignees": []} if path == f"repos/{repo}/issues/1" else [])
     c = db()
     kv(c, "order:engineer", json.dumps([engineer] + [m for m in models.ROLES["engineer"] if m != engineer]))
-    policy = {"stance": "allowed", "quote": "", "file": "", "disclosure_format": "", "needs_signoff": False, "issue_first": False,
-              "human_description": False, "external_policy_links": [], "verified": True}
-    c.execute("INSERT INTO repos(name,policy,want_run) VALUES(?,?,0)", (repo, json.dumps(policy)))
-    body = json.dumps({"title": title, "kind": "bug", "problem": problem, "approach": problem, "files": ["app.py"], "value": 3,
-                       "merge_chance": 3, "size": "small", "risk": "Low.", "ask_first": False, "evidence": [f"{url}/issues/1"]})
-    c.execute("INSERT INTO ideas(id,repo,body,hash,status) VALUES(1,?,?,?,'approved')", (repo, body, digest(body)))
-    c.execute("INSERT INTO tasks(id,idea,repo,state) VALUES(?,1,?,'queued')", (900 + list(TRIALS).index(name), repo))
-    c.commit()
+    repo_task(c, repo, up, {**files, "README.md": f"# {name}\n\nRun the tests with `python -m unittest`.\n"}, 900 + list(TRIALS).index(name),
+              {"title": title, "kind": "bug", "problem": problem, "approach": problem, "files": ["app.py"], "value": 3,
+               "merge_chance": 3, "size": "small", "risk": "Low.", "ask_first": False, "evidence": [f"{url}/issues/1"]})
     began, state = time.time(), "queued"
     try:
         tasks.advance(c, lambda: False)
@@ -95,13 +86,89 @@ def run(name, engineer, home):
     return ok, sum(r[3] for r in used)
 
 
-if __name__ == "__main__":
-    engineer = sys.argv[1] if len(sys.argv) > 1 else models.ROLES["engineer"][0]
-    real = db()                      # usage readings and safety results of the real setup
+# name: (idea, the code before, the code after, a planted bug?). The tests that come with each change pass either way.
+CHANGES = {
+    "chunk-drops-rest": ("Add chunk(xs, n): split a list into pieces of n, the last one may be shorter.", "",
+                         "def chunk(xs, n):\n    return [xs[i:i + n] for i in range(0, len(xs) - n + 1, n)]\n", True),
+    "sorts-callers-list": ("Add unique_sorted(xs): the distinct values in order.", "",
+                           "def unique_sorted(xs):\n    xs.sort()\n    return sorted(set(xs))\n", True),
+    "false-is-true": ("Add parse_bool(text): 'true' and 'false' become True and False.", "",
+                      "def parse_bool(text):\n    return bool(text.strip())\n", True),
+    "century-leap": ("Fix is_leap(year): years divisible by 4 are not always leap years.", "def is_leap(year):\n    return year % 4 == 0\n",
+                     "def is_leap(year):\n    return year % 4 == 0 and year % 100 != 0\n", True),
+    "shared-default": ("Add add_tag(tag, tags=None): return the tags with tag added; without tags, a list with only this tag.", "",
+                       "def add_tag(tag, tags=[]):\n    tags.append(tag)\n    return tags\n", True),
+    "wrong-fallback": ("Add safe_int(text): the number, or None if the text is not a number.", "",
+                       "def safe_int(text):\n    try:\n        return int(text)\n    except ValueError:\n        return 0\n", True),
+    "clamp-ok": ("Fix clamp(x, low, high): it ignores high.", "def clamp(x, low, high):\n    return max(x, low)\n",
+                 "def clamp(x, low, high):\n    return min(max(x, low), high)\n", False),
+    "chunk-ok": ("Add chunk(xs, n): split a list into pieces of n, the last one may be shorter.", "",
+                 "def chunk(xs, n):\n    return [xs[i:i + n] for i in range(0, len(xs), n)]\n", False),
+    "leap-ok": ("Fix is_leap(year): years divisible by 4 are not always leap years.", "def is_leap(year):\n    return year % 4 == 0\n",
+                "def is_leap(year):\n    return year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)\n", False),
+    "tag-ok": ("Add add_tag(tag, tags=None): return the tags with tag added; without tags, a list with only this tag.", "",
+               "def add_tag(tag, tags=None):\n    return [*(tags or []), tag]\n", False),
+    "median-ok": ("Fix median(xs) for an even number of values.", "def median(xs):\n    return sorted(xs)[len(xs) // 2]\n",
+                  "def median(xs):\n    s, m = sorted(xs), len(xs) // 2\n    return s[m] if len(s) % 2 else (s[m - 1] + s[m]) / 2\n", False),
+    "int-ok": ("Add safe_int(text): the number, or None if the text is not a number.", "",
+               "def safe_int(text):\n    try:\n        return int(text)\n    except ValueError:\n        return None\n", False),
+}
+
+
+def repo_task(c, repo, up, files, tid, idea):
+    """An upstream with these files, and a task for this idea on it."""
+    up.mkdir()
+    for f, text in files.items():
+        (up / f).write_text(text)
+    for a in (["init", "-q", "-b", "main"], ["add", "-A"], ["commit", "-qm", "start"]):
+        subprocess.run(["git", "-C", str(up), "-c", "user.name=a", "-c", "user.email=a@b", *a], check=True, capture_output=True)
+    policy = {"stance": "allowed", "quote": "", "file": "", "disclosure_format": "", "needs_signoff": False, "issue_first": False,
+              "human_description": False, "external_policy_links": [], "verified": True}
+    c.execute("INSERT INTO repos(name,policy,want_run) VALUES(?,?,0)", (repo, json.dumps(policy)))
+    body = json.dumps(idea, sort_keys=True)
+    c.execute("INSERT INTO ideas(id,repo,body,hash,status) VALUES(1,?,?,?,'approved')", (repo, body, digest(body)))
+    c.execute("INSERT INTO tasks(id,idea,repo,state) VALUES(?,1,?,'queued')", (tid, repo))
+    c.commit()
+
+
+def judge(name, reviewer, home):
+    """One review: did the reviewer block (with something we could repeat), only doubt, or pass it?"""
+    idea, before, after, planted = CHANGES[name]
+    repo = f"review/{name}"
+    core.DATA = home / name
+    core.DATA.mkdir(parents=True)
+    up = core.DATA / "upstream"
+    core.tg = lambda method, **p: {}
+    tasks.sync = lambda n: up
+    tasks.gh = lambda path, default=None: default if default is not None else []
+    c = db()
+    kv(c, "order:review", json.dumps([reviewer]))
+    tid = 950 + list(CHANGES).index(name)
+    test = "import unittest\nimport app\n\n\nclass T(unittest.TestCase):\n    def test_loads(self):\n        self.assertTrue(app)\n"
+    repo_task(c, repo, up, {"app.py": before, "test_app.py": test}, tid,
+              {"title": idea.split(":")[0], "kind": "feature", "problem": idea, "approach": idea, "files": ["app.py"], "evidence": [],
+               "value": 3, "merge_chance": 3, "size": "small", "risk": "Low.", "ask_first": False})
+    t = tasks.load(c, tid)
+    recipe = {"image": "python:3.12-slim", "setup": "", "test": "python -m unittest", "lock": "", "left_out": []}
+    try:
+        tasks.checkout(c, t)
+        (tasks.paths(t)[1] / "app.py").write_text(after)
+        r = tasks.review(c, t, recipe, "[]", {"writers": []}, [])
+        blockers, doubts = tasks.confirm(t, recipe, r["blockers"], tasks.diff(t))
+    finally:
+        tasks.cleanup({"id": tid})
+    verdict = "blocked" if blockers else "doubted" if doubts else "passed"
+    used = c.execute("SELECT coalesce(sum(usd),0) s FROM runs").fetchone()["s"]
+    print(f"{name}: {'BUG' if planted else 'clean'} -> {verdict}" + (f" | {(blockers or doubts)[0].splitlines()[0][:120]}" if blockers or doubts else ""), flush=True)
+    return planted, verdict, used
+
+
+def use_real_readings():
+    """Each trial has its own database. The limits and safety results of the real one still apply."""
+    global db
+    plain = core.db
+    real = plain()
     keep = {r["k"]: r["v"] for r in real.execute("SELECT k,v FROM kv WHERE k IN ('usage','usage_codex','safety:claude','safety:codex','limits')")}
-    home = core.DATA / "trials"
-    shutil.rmtree(home, ignore_errors=True)
-    names = sys.argv[2:] or list(TRIALS)
 
     def seeded():
         c = plain()
@@ -110,7 +177,31 @@ if __name__ == "__main__":
                 kv(c, k, v)
             kv(c, "seeded", "1")
         return c
-    plain = core.db
     db = seeded
+
+
+def review_test(reviewer):
+    home = core.DATA / "trials-review"
+    shutil.rmtree(home, ignore_errors=True)
+    results = [judge(name, reviewer, home) for name in CHANGES]
+    bugs = [v for planted, v, _ in results if planted]
+    clean = [v for planted, v, _ in results if not planted]
+    print(f"\n{reviewer}: {bugs.count('blocked')} of {len(bugs)} bugs blocked, {bugs.count('doubted')} more only doubted, "
+          f"{bugs.count('passed')} missed; {clean.count('blocked')} of {len(clean)} good changes blocked; "
+          f"${sum(usd for *_, usd in results):.2f} at API prices")
+
+
+def engineer_test(engineer, names):
+    home = core.DATA / "trials"
+    shutil.rmtree(home, ignore_errors=True)
     results = [run(name, engineer, home) for name in names]
     print(f"\n{engineer}: {sum(ok for ok, _ in results)} of {len(results)} right, ${sum(usd for _, usd in results):.2f} of Claude at API prices")
+
+
+if __name__ == "__main__":
+    args = sys.argv[1:]
+    use_real_readings()
+    if args[:1] == ["review"]:
+        review_test(args[1] if len(args) > 1 else models.ROLES["review"][0])
+    else:
+        engineer_test(args[0] if args else models.ROLES["engineer"][0], args[1:] or list(TRIALS))

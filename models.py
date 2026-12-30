@@ -174,7 +174,7 @@ def server(c, box):
     return {"command": "/usr/bin/python3", "args": ["-B", str(BOX_SERVER), str(core.DATA), str(box)]} if box else None
 
 
-def ai(c, stage, repo, prompt, schema, cwd, edit=False, box=None, avoid=None, budget=None, timeout=1500):
+def ai(c, stage, repo, prompt, schema, cwd, edit=False, box=None, avoid=None, budget=None, timeout=1500, retry=True):
     """One session of one model. box is the state file of the task's container, if the model may run commands there."""
     global LAST
     role, effort, cap, doing = STAGES[stage]
@@ -187,7 +187,10 @@ def ai(c, stage, repo, prompt, schema, cwd, edit=False, box=None, avoid=None, bu
     if answer is None:
         if limited:       # remember it, then the other company continues, or the work waits
             core.used_up(c, model.split(":")[0])
-            return ai(c, stage, repo, prompt, schema, cwd, edit, box, avoid, budget, timeout)
+            return ai(c, stage, repo, prompt, schema, cwd, edit, box, avoid, budget, timeout, retry)
+        if retry and core.HICCUP.search(why):
+            time.sleep(20)
+            return ai(c, stage, repo, prompt, schema, cwd, edit, box, avoid, budget, timeout, retry=False)
         raise RuntimeError(f"{stage} step failed: {why}")
     LAST = model
     return answer

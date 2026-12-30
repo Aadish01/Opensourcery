@@ -197,8 +197,15 @@ def discord_messages(channel):
 
 
 # ---------- github and git ----------
+HICCUP = re.compile(r"connection (reset|refused|error)|ECONNRESET|ETIMEDOUT|overloaded|HTTP 50[234]|\b529\b|TLS handshake|no such host|i/o timeout", re.I)
+
+
 def gh(path, default=None):
-    p = subprocess.run(["gh", "api", "--method", "GET", path], capture_output=True, text=True, timeout=60)
+    for attempt in (1, 2):           # reading is safe to repeat, so a network hiccup gets one more try
+        p = subprocess.run(["gh", "api", "--method", "GET", path], capture_output=True, text=True, timeout=60)
+        if not (p.returncode and attempt == 1 and HICCUP.search(p.stderr)):
+            break
+        time.sleep(3)
     if p.returncode:
         if default is not None and "HTTP 404" in p.stderr:
             return default

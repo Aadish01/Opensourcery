@@ -413,6 +413,8 @@ def checks(c):
     log = "ok 1 - a\nnot ok 2 - adds numbers\nFAIL: test_x (mod.Case)\ntest engine::draws ... FAILED\n--- FAIL: TestGo (0.01s)\n✖ opens (12.5ms)\n"
     assert tasks.failing(log) == {"adds numbers", "test_x (mod.Case)", "engine::draws", "TestGo", "opens"}, tasks.failing(log)
     assert tasks.failing("FAILED (failures=2)\n") == set(), "a total is not a test name"
+    assert core.HICCUP.search("API Error: 529 overloaded") and core.HICCUP.search("read: connection reset by peer")
+    assert not core.HICCUP.search("HTTP 404: Not Found") and not core.HICCUP.search("tests still fail")
     for f in ("test_a.py", "a/tests/b.rs", "x.test.ts", "pkg/y_test.go", "src/FooTest.java"):
         assert tasks.TESTFILE.search(f), f
     assert not tasks.TESTFILE.search("src/contest.py") and not tasks.TESTFILE.search("src/latest/a.ts")
