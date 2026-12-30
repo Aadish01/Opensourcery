@@ -145,6 +145,7 @@ def main(real=False):
 
     def step(want):
         kv(c, "watched", "0")
+        pilot.serve(c)
         pilot.work()
         s = c.execute("SELECT state FROM tasks").fetchone()["state"]
         assert s == want, f"expected {want}, got {s}. Last message:\n{w.sent[-1][0]}"
@@ -262,7 +263,7 @@ def main(real=False):
     assert refs().count("noreply.github.com>") == 2, "the fix was pushed as a second commit"
     assert "PRIVATE" not in refs() + str(w.writes) and "tests" not in w.writes[-1][1]["body"].lower(), "private notes stay private"
     go("/stop"); w.pr = {**w.pr, "state": "closed", "merged": True}
-    kv(c, "watched", "0"); pilot.work(); assert c.execute("SELECT state FROM tasks").fetchone()["state"] == "live", "/stop stops everything"
+    kv(c, "watched", "0"); pilot.serve(c); pilot.work(); assert c.execute("SELECT state FROM tasks").fetchone()["state"] == "live", "/stop stops everything"
     go("/resume"); step("merged"); assert "PRs merged: 1 of 1" in tasks.score(c) and "Fix rounds per PR: 1.0" in tasks.score(c); assert not tasks.paths({"id": 1})[0].parent.exists()
 
     # Learning: only lessons tied to a real event, only after a tap.
@@ -270,7 +271,7 @@ def main(real=False):
     assert not c.execute("SELECT 1 FROM lessons").fetchone()
     if not real:
         assert "Invented" not in str(w.sent)
-        go(tap=button("Keep lesson")); pilot.work()
+        go(tap=button("Keep lesson")); pilot.serve(c)
         assert "full sentences" in core.lessons(c, REPO)
     elif any(b["text"] == "Keep lesson" for _, k in w.sent for b in k):
         print("\n===== lesson\n" + w.sent[-1][0])
@@ -313,6 +314,21 @@ def main(real=False):
     go("/run"); assert one("SELECT sum(want_run) FROM repos") == 2
     c.execute("DELETE FROM tasks WHERE id IN (51,52)"); c.commit()
 
+    # A newly added project is installed once, ahead of its first idea, and leaves nothing behind but the saved setup.
+    assert kv(c, "prep:acme/gone") == "1"
+    c.execute("DELETE FROM runs WHERE stage='x'"); read(10)
+    tasks.prepare_repo(c, "acme/gone")
+    assert c.execute("SELECT recipe FROM repos WHERE name='acme/gone'").fetchone()["recipe"] and not list((core.DATA / "work").glob("new-*"))
+    go("/remove acme/gone"); assert kv(c, "prep:acme/gone") == "0"
+
+    # A copy of the database every day, the last 7 kept.
+    old = core.DATA / "backups"
+    old.mkdir(exist_ok=True)
+    for d in range(1, 10):
+        (old / f"pilot-2000-01-0{d}.db").write_text("")
+    pilot.backup(c)
+    assert len(list(old.glob("pilot-*.db"))) == 7 and (old / time.strftime("pilot-%Y-%m-%d.db")).stat().st_size
+
     # Two PRs closed in a row stop the pipeline.
     c.execute("UPDATE tasks SET state='closed'")
     for n in (2, 3):
@@ -326,33 +342,55 @@ def main(real=False):
 
 
 def box():
-    """Real Docker, no AI, about a minute: a stuck run is stopped, a busy silent one isn't, and edited packages are installed."""
+    """Real Docker, no AI, about a minute: stuck runs are stopped, and a project is installed once and then only updated."""
     core.DATA = Path(tempfile.mkdtemp(dir="/private/tmp"))
-    t = {"id": 990}
+    t = {"id": 990, "repo": "selftest/box"}
     g, src = tasks.paths(t)
     src.mkdir(parents=True)
     core.git("init", "--quiet", "--bare", str(g))
     core.git("--git-dir", str(g), "config", "core.bare", "false")
-    (src / "package.json").write_text('{"name": "x"}')
-    (src / "package-lock.json").write_text("old")
+    for name, text in (("package.json", "one"), ("package-lock.json", "old"), ("a.txt", "a"), ("gone.txt", "b")):
+        (src / name).write_text(text)
     tasks.tgit(t, "add", "-A")
     tasks.tgit(t, "-c", "user.name=a", "-c", "user.email=a@b", "commit", "-qm", "start")
     tasks.tgit(t, "update-ref", "refs/pilot/base", "HEAD")
-    recipe = {"image": "python:3.12-slim", "setup": "cp package-lock.json /installed", "lock": "echo new > package-lock.json",
-              "test": "grep -q old /installed"}
+    recipe = {"image": "python:3.12-slim", "setup": "echo x >> /installs; cp package-lock.json /installed",
+              "lock": "echo new > package-lock.json", "test": ""}
+    check = lambda cmd, **r: tasks.test(t, {**recipe, "test": cmd, **r})[0]
+    installs = lambda n: f'test "$(wc -l < /installs)" = {n}'
     try:
-        assert tasks.test(t, recipe)[0], "the first test installs the project"
-        started = tasks.docker("inspect", "-f", "{{.Id}}", tasks.box(t))[1]
-        assert tasks.test(t, recipe)[0] and tasks.docker("inspect", "-f", "{{.Id}}", tasks.box(t))[1] == started, "and the second reuses it"
+        assert check(installs(1) + " && grep -q old /installed && touch /dirty"), "the first test installs the project"
+        assert check(installs(1) + " && test -e /dirty"), "the second uses the same container"
+        tasks.close_box(t)
+        began = time.time()
+        assert check(installs(1) + " && test ! -e /dirty"), "after a restart: no new install, and nothing left over from tests"
+        assert time.time() - began < 5, "and it is back within 5 seconds"
+
         code, out = tasks.inside(t, "echo started; sleep 301", quiet=5)
         assert code == 124 and "started" in out and "stuck" in out and "sleep 301" in out, out
         assert "sleep 301" not in tasks.docker("top", tasks.box(t), "-eo", "pid,args")[1], "nothing is left running"
         assert tasks.inside(t, "timeout 25 sh -c 'while :; do :; done'; echo busy", quiet=5) == (0, "busy\n"), "busy but silent is fine"
-        (src / "package.json").write_text('{"name": "y"}')
-        assert tasks.test(t, {**recipe, "test": "grep -q new /installed"})[0], "changed packages are installed before testing"
+
+        old = tasks.docker("exec", tasks.box(t), "stat", "-c", "%Y", "/src/package.json")[1]
+        (src / "a.txt").write_text("changed")
+        (src / "gone.txt").unlink()
+        assert check(installs(1) + " && grep -q changed a.txt && test ! -e gone.txt"), "a code change needs no install"
+        assert tasks.docker("exec", tasks.box(t), "stat", "-c", "%Y", "/src/package.json")[1] == old, "untouched files keep their time"
+
+        (src / "package.json").write_text("two")
+        assert check(installs(2) + " && grep -q new /installed && test ! -e /dirty"), "a package change is installed on top, in a clean container"
         assert (src / "package-lock.json").read_text() == "new\n", "the rebuilt lockfile is part of the change"
+        tasks.tgit(t, "reset", "-q", "--hard")
+        assert check(installs(1) + " && grep -q old /installed && grep -qx a a.txt"), "our change never gets into the saved image"
+
+        tasks.close_box(t)
+        assert check("test -e /fresh", setup="test ! -e /installed && touch /fresh"), "if the saved image doesn't work, once more from nothing"
+        assert not tasks.open_box(t, {**recipe, "setup": "touch /part; false"})[0]
+        assert tasks.open_box(t, {**recipe, "setup": "test -e /part"}, keep=True)[0], "a failed install is continued, not repeated"
+        assert tasks.docker("exec", tasks.box(t), "python3", "-c", "import socket; socket.create_connection(('1.1.1.1', 443), 3)", check=False)[0], "no network"
     finally:
-        tasks.docker("rm", "-f", tasks.box(t), check=False)
+        tasks.close_box(t)
+        tasks.forget_image(t["repo"])
     print("box check passed")
 
 

@@ -82,7 +82,7 @@ def tg(method, **params):
     token = secret("oss-pilot-telegram")
     data = urllib.parse.urlencode({k: v if isinstance(v, str) else json.dumps(v) for k, v in params.items()}).encode()
     try:
-        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/{method}", data, timeout=20) as r:
+        with urllib.request.urlopen(f"https://api.telegram.org/bot{token}/{method}", data, timeout=20 + params.get("timeout", 0)) as r:
             return json.load(r)["result"]
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"telegram {method}: {e.code} {cut(e.read().decode(errors='replace'), 200)}") from None

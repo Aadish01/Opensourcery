@@ -8,6 +8,10 @@ idea [tap] > ask on the issue [tap] > maintainer answers [tap] > code, tests, re
   > open PR [tap] > you paste the Discord message > comments and CI > reply or fix [tap] > merged > lessons [tap]
 ```
 
+A listener is always on: it answers your taps in seconds, publishes what you approved and watches GitHub. A separate
+worker does the slow parts (AI and tests). The Mac doesn't sleep while it is on power. Every project is installed once
+and saved as a Docker image, so later changes start from it.
+
 The pinned Telegram message shows progress without notifying you. If it says "Alive" more than 10 minutes ago, your Mac
 is asleep or something broke. When your Claude limit runs low, work keeps its place and continues after the reset.
 
@@ -32,19 +36,21 @@ Small fixes skip the "ask first" step unless the project wants an issue first.
 
 ```
 /usr/bin/python3 pilot.py test        # self-test, no AI, takes seconds
-/usr/bin/python3 pilot.py install     # run every minute
+/usr/bin/python3 selftest.py box      # real Docker without AI, about a minute
+/usr/bin/python3 pilot.py install     # keep it running
 /usr/bin/python3 pilot.py uninstall   # stop running
 ```
 
 Needs Docker Desktop running, `gh` signed in, and `claude` signed in.
 Tokens live in the macOS Keychain: `oss-pilot-telegram`, and optionally `oss-pilot-discord`.
-Limits, models and your Telegram ID are at the top of `core.py`. Logs and state are in `data/`.
+Limits, models and your Telegram ID are at the top of `core.py`. Logs and state are in `data/`, with a copy of the
+database for each of the last 7 days in `data/backups/`.
 
 ## Files
 
 - `core.py`: storage, Telegram, GitHub, and the locked-down AI runner
 - `ideas.py`: project rules, research, ideas
 - `tasks.py`: coding, tests, review, PRs, replies, lessons
-- `pilot.py`: commands, buttons, schedule
+- `pilot.py`: the listener, the worker, commands and buttons
 - `selftest.py`: full rehearsal against a fake GitHub
-- `guard.py`: runs every minute, only starts code that passed the self-test, and alerts you if it breaks
+- `guard.py`: runs every minute, only puts code live that passed the self-test, keeps the listener running and alerts you if it breaks

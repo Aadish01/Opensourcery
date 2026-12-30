@@ -169,34 +169,99 @@ def docker(*args, check=True, timeout=900, data=None):
     return p.returncode, out
 
 
+BOXES = {}           # what each running container holds: files, and the package files it was installed with
+
+
 def close_box(t):
     docker("rm", "-f", box(t), check=False)
-    INSTALLED.pop(box(t), None)
+    BOXES.pop(box(t), None)
+
+
+def listing(t):
+    """Every file in the working copy with its mode and content id."""
+    tgit(t, "add", "-A")
+    rows = (l.split("\t", 1) for l in tgit(t, "ls-files", "-s", "-z").split("\0") if l)
+    return {f: " ".join(m.split()[:2]) for m, f in rows if not m.startswith("160000")}
 
 
 def upload(t):
-    """Copy the files in. No folder on this Mac is ever mounted."""
-    src = paths(t)[1]
+    """Copy in only what differs, so compilers don't think the whole project is new. No folder on this Mac is ever mounted."""
+    src, have, want = paths(t)[1], BOXES[box(t)]["files"], listing(t)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
-        for f in filter(None, tgit(t, "ls-files", "-z", "-co", "--exclude-standard").split("\0")):
+        for f in (f for f in want if want[f] != have.get(f)):
             p = src / f
             if p.is_file() and not p.is_symlink():
                 info = tar.gettarinfo(str(p), f)
                 info.uid = info.gid = 0
+                info.mtime = time.time()     # newer than any earlier build of the same file
                 with open(p, "rb") as fh:
                     tar.addfile(info, fh)
     docker("exec", "-i", box(t), "tar", "-x", "-C", "/src", data=buf.getvalue())
-    gone = [f for f in tgit(t, "diff", "--name-only", "-z", "--diff-filter=D", "refs/pilot/base").split("\0") if f]
+    gone = [f for f in have if f not in want]
     if gone:
-        docker("exec", "-w", "/src", box(t), "rm", "-f", "--", *gone)
+        docker("exec", "-i", "-w", "/src", box(t), "xargs", "-0", "rm", "-f", "--", data="\0".join(gone).encode())
+    BOXES[box(t)]["files"] = want
+
+
+# ---------- one saved image per project ----------
+KEEP, ROOM, LAYERS = 3, 20e9, 10     # projects kept, free disk needed to save one, updates on top before a fresh install
+
+
+def image_of(repo):
+    return f"oss-pilot-base:{digest(repo)}", core.DATA / "images" / f"{digest(repo)}.json"
+
+
+def saved_image(repo, recipe):
+    """The project as it was right after its last good install, or None."""
+    name, meta = image_of(repo)
+    m = json.loads(meta.read_text()) if meta.exists() else None
+    if not m or m["image"] != recipe["image"] or m["saves"] >= LAYERS:
+        return None
+    code, out = docker("image", "inspect", "-f", "{{.Id}}", name, check=False)
+    return m if code == 0 and out.strip() == m["id"] else None
+
+
+def note_image(repo, m):
+    f = image_of(repo)[1]
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(m))
+    tmp.rename(f)
+
+
+def forget_image(repo):
+    name, meta = image_of(repo)
+    docker("image", "rm", "-f", name, check=False)
+    meta.unlink(missing_ok=True)
+
+
+def save_image(t, recipe, saves):
+    """Only ever called on the untouched project, before any test has run in the container."""
+    if shutil.disk_usage(core.DATA).free < ROOM:
+        return
+    name = image_of(t["repo"])[0]
+    code, _ = docker("commit", "--change", "LABEL oss-pilot=1", box(t), name, check=False)
+    if code:
+        return
+    ident = docker("image", "inspect", "-f", "{{.Id}}", name)[1].strip()
+    note_image(t["repo"], {"repo": t["repo"], "id": ident, "image": recipe["image"], "setup": recipe["setup"], "saves": saves,
+                           "files": BOXES[box(t)]["files"], "used": time.time()})
+    every = sorted((json.loads(f.read_text()) for f in (core.DATA / "images").glob("*.json")), key=lambda m: -m["used"])
+    for m in every[KEEP:]:
+        forget_image(m["repo"])
+    docker("image", "prune", "-f", "--filter", "label=oss-pilot=1", check=False)     # our own replaced images, nothing else
 
 
 QUIET = 90           # seconds without output and without CPU use before a run counts as stuck
 DEPS = re.compile(r"(^|/)(package\.json|pnpm-workspace\.yaml|[^/]*[-.]lock(\.json|\.yaml)?|bun\.lockb|Cargo\.toml|pyproject\.toml|"
                   r"setup\.(py|cfg)|requirements[^/]*\.txt|go\.(mod|sum)|Gemfile)$")
 LOCKS = re.compile(r"(^|/)([^/]*[-.]lock(\.json|\.yaml)?|go\.sum)$")
-INSTALLED = {}       # which package changes each container was installed with
+SMALL_BUILDS = ("-e", "CARGO_PROFILE_DEV_DEBUG=0", "-e", "CARGO_PROFILE_TEST_DEBUG=0")    # keeps the saved image small
+
+
+def packages(files):
+    return {f: i for f, i in files.items() if DEPS.search(f)}
 
 
 def deps(t):
@@ -259,31 +324,68 @@ def relock(t, recipe):
     return True, out
 
 
-def open_box(t, recipe):
-    """Install with network, then cut the network before any test runs. No credentials are passed in."""
+def open_box(t, recipe, keep=False):
+    """Get the project installed, then cut the network before any test runs. No credentials are passed in.
+
+    Starts from the saved image and installs only what differs. keep continues in the container of a failed install.
+    """
     if not re.fullmatch(r"[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9._-]+)?", recipe["image"]):
         raise RuntimeError(f"odd container image name: {recipe['image']}")
-    close_box(t)
-    docker("run", "-d", "--rm", "--name", box(t), "--memory", "4g", "--cpus", "4", "--pids-limit", "1024",
-           "--security-opt", "no-new-privileges", "-w", "/src", "--entrypoint", "sleep", recipe["image"], "7200")
-    upload(t)
-    ok, out = relock(t, recipe) if recipe.get("lock") and deps(t) else (True, "")
-    if ok:
-        code, out = inside(t, recipe["setup"] or "true")
-        ok = code == 0
-    docker("network", "disconnect", "bridge", box(t))
-    INSTALLED[box(t)] = deps(t)
-    return ok, out
+    b = box(t)
+    keep = keep and b in BOXES
+    saved = None if keep else saved_image(t["repo"], recipe)     # a kept container didn't start from the saved image
+    for start in ([saved] if saved else []) + [None]:
+        if not keep:
+            close_box(t)
+            docker("run", "-d", "--rm", "--name", b, "--memory", "4g", "--cpus", "4", "--pids-limit", "1024",
+                   "--security-opt", "no-new-privileges", *SMALL_BUILDS, "-w", "/src", "--entrypoint", "sleep",
+                   start["id"] if start else recipe["image"], "7200")
+            BOXES[b] = {"files": start["files"] if start else {}}
+        keep = False
+        upload(t)
+        ok, out, same = True, "", start and start["setup"] == recipe["setup"] and packages(start["files"]) == packages(BOXES[b]["files"])
+        if not same:
+            if recipe.get("lock") and deps(t):
+                ok, out = relock(t, recipe)
+            if ok:
+                code, out = inside(t, recipe["setup"] or "true")
+                ok = code == 0
+        if ok:
+            break                # otherwise the saved image is no use here: once more from nothing
+    if not ok:
+        return False, out        # still has network, but test() refuses a container without "deps"
+    docker("network", "disconnect", "bridge", b)
+    if start:
+        note_image(t["repo"], {**start, "used": time.time()})
+    if not same and not tgit(t, "diff", "--cached", "--name-only", "refs/pilot/base").strip():
+        save_image(t, recipe, start["saves"] + 1 if start else 1)
+    BOXES[b]["deps"] = packages(listing(t))
+    return True, out
 
 
 def test(t, recipe):
-    if INSTALLED.get(box(t)) != deps(t):     # not installed yet, or the tests would run against the old packages
+    b = BOXES.get(box(t), {})
+    # Not installed yet, gone, or its packages are not the ones this change needs.
+    if "deps" not in b or b["deps"] != packages(listing(t)) or docker("inspect", box(t), check=False)[0]:
         ok, out = open_box(t, recipe)
         if not ok:
             return False, "Installing the project failed:\n" + out
     upload(t)
     code, out = inside(t, recipe["test"], quiet=QUIET)
     return code == 0, out
+
+
+def baseline(t, recipe):
+    """The project's own tests before we touch anything. Skipped when exactly this version already passed."""
+    m = saved_image(t["repo"], recipe)
+    key = digest(tgit(t, "rev-parse", "refs/pilot/base^{tree}") + recipe["test"])
+    if m and m.get("passed") == key:
+        return True, ""
+    ok, out = test(t, recipe)
+    m = saved_image(t["repo"], recipe)
+    if ok and m:
+        note_image(t["repo"], {**m, "passed": key})
+    return ok, out
 
 
 RECIPE = obj(image=S, setup=S, test=S, lock=S, left_out=LIST)
@@ -293,15 +395,16 @@ def prepare(c, t):
     """Find test commands that pass on the untouched project, so later failures are ours."""
     row = c.execute("SELECT recipe FROM repos WHERE name=?", (t["repo"],)).fetchone()
     key = "setup:" + t["repo"]           # what earlier tries learned, so a retry doesn't start from zero
-    recipe, out, have = json.loads(row["recipe"] or "null"), kv(c, key), None
+    recipe, out, have, last = json.loads(row["recipe"] or "null"), kv(c, key), None, None
     for n in (1, 2, 3):
         if not recipe:
             recipe = claude(c, "recipe", t["repo"], BUILD, "medium", f"""
 Work out how to run this project's tests in a fresh Linux container. Read its CI config and docs.
 image: an official public Docker image with tag. setup: one shell command that installs everything the tests need, run in
-/src with network. The files are copied without a .git folder, so handle that if the build needs one. test: one shell
+/src with network. It also runs again on top of an earlier install, so it must be safe to repeat. The files are copied without a .git folder, so handle that if the build needs one. test: one shell
 command that runs the main test suite with no network, in under 10 minutes. Set a time limit per test where the test
-runner has one. Leave out only tests that need the network, a browser or outside services, or that the output below shows
+runner has one. Files change between runs without setup running again, so test must first rebuild, offline, whatever it uses
+that is compiled from them. Leave out only tests that need the network, a browser or outside services, or that the output below shows
 failing or stuck here on the untouched project, never others. Leave out single files or packages, not whole suites.
 left_out: each one you left out and why, in a few plain words. Never leave out tests for these files: {json.dumps(t['idea']['files'])}
 lock: one shell command that brings the lockfile in line with edited package files, with network, before setup has run, so
@@ -311,11 +414,12 @@ if the project has no lockfile.
         ok = have == (recipe["image"], recipe["setup"])
         if not ok:
             now(c, f"Installing the project, try {n} of 3 - {t['repo']}")
-            ok, out = open_box(t, recipe)
+            ok, out = open_box(t, recipe, keep=last == recipe["image"])
+            last = None if ok else recipe["image"]
             have = (recipe["image"], recipe["setup"]) if ok else None
         if ok:
             now(c, f"Running its own tests before changing anything, try {n} of 3 - {t['repo']}")
-            ok, out = test(t, recipe)
+            ok, out = baseline(t, recipe)
         if ok:
             c.execute("UPDATE repos SET recipe=? WHERE name=?", (json.dumps(recipe), t["repo"]))
             kv(c, key, "")
@@ -324,6 +428,21 @@ if the project has no lockfile.
         out, recipe = json.dumps(recipe) + f"\n{'The tests' if have else 'The install'} failed:\n" + out, None
         kv(c, key, out)
     raise RuntimeError(f"couldn't get the project's own tests to pass before changing anything:\n{out[-500:]}")
+
+
+def prepare_repo(c, name):
+    """Install a newly added project now, so its first idea doesn't wait for it."""
+    row = c.execute("SELECT policy, recipe FROM repos WHERE name=?", (name,)).fetchone()
+    if not row or json.loads(row["policy"] or "{}").get("stance") == "banned":
+        return
+    if not row["recipe"]:
+        check_limits(c, new_work=True)       # installing needs no AI, working out how to install does
+    t = {"id": "new-" + digest(name), "repo": name, "idea": {"files": []}}
+    try:
+        checkout(c, t)
+        prepare(c, t)
+    finally:
+        cleanup(t)
 
 
 # ---------- writing and reviewing ----------
@@ -507,6 +626,7 @@ Write a short Discord message asking the project team to review this PR. 2-4 pla
 matters, the link. No hype, no pinging people. {fb}
 PR: {t['pr_url']}
 IDEA: {json.dumps(t['idea'])}""", obj(text=S), sync(t["repo"]))
+    t = load(c, t["id"])         # the listener may have added comments while we were writing
     t["want_discord"] = False
     save(c, t)
     say(r["text"])
@@ -794,8 +914,8 @@ def score(c):
 
 
 def advance(c, stopped):
-    """Move every task forward one step."""
-    for row in c.execute("SELECT id FROM tasks WHERE state IN ('ask','queued','code','live','respond') ORDER BY id").fetchall():
+    """Move every task forward one step. Maintainers' comments come first."""
+    for row in c.execute("SELECT id FROM tasks WHERE state IN ('ask','queued','code','live','respond') ORDER BY state!='respond', id").fetchall():
         if stopped():
             return
         t = load(c, row["id"])

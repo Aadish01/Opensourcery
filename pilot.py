@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Opensourcery: finds, builds and looks after open-source contributions, with your tap before anything public.
 
-pilot.py tick       read Telegram, start the worker if there is something to do (run every minute)
-pilot.py work       do the waiting jobs
+pilot.py listen     always on: your messages and taps, publishing, GitHub. Starts the worker
+pilot.py tick       one round of the listener
+pilot.py work       do the waiting jobs that need AI or Docker
 pilot.py test       self-test, no network and no AI
-pilot.py install    run tick every minute with launchd
-pilot.py uninstall  remove that schedule
+pilot.py install    run the guard every minute with launchd, which keeps the listener running
+pilot.py uninstall  stop both
 """
-import fcntl, json, os, re, signal, subprocess, sys, time, traceback
+import fcntl, json, os, re, signal, sqlite3, subprocess, sys, time, traceback
 from pathlib import Path
 
 from core import *
@@ -62,7 +63,8 @@ def handle(c, u):
         name = f"{m[1]}/{m[2]}"
         c.execute("INSERT INTO repos(name) VALUES(?) ON CONFLICT(name) DO UPDATE SET want_run=1", (name,))
         kv(c, "off:" + name, "0")
-        return say(f"Added {name}. Research takes a few minutes.")
+        kv(c, "prep:" + name, "1")
+        return say(f"Added {name}. Research takes a few minutes, then I install the project so its first change starts fast.")
     if cmd == "/remove":
         m = REPO_RE.match(arg)
         return say(remove(c, f"{m[1]}/{m[2]}") if m else "Send it like this: /remove owner/repo")
@@ -158,6 +160,7 @@ def remove(c, name):
     if any(t["state"] == "code" for t in drop):
         stop_worker()        # other repos continue from their saved place within a minute
     kv(c, "off:" + name, "1")
+    kv(c, "prep:" + name, "0")
     c.execute("UPDATE repos SET want_run=0 WHERE name=?", (name,))
     c.execute("UPDATE ideas SET status='removed' WHERE repo=? AND status IN ('pending','revise')", (name,))
     for t in drop:
@@ -167,6 +170,8 @@ def remove(c, name):
     for t in drop:
         tasks.cleanup({"id": t["id"]})
     kept = len(todo) - len(drop)
+    if not kept:
+        tasks.forget_image(name)
     return f"Removed {name}. Use /add to bring it back." + (f" I'll still look after its {kept} open PR." if kept else "")
 
 
@@ -264,6 +269,19 @@ def run_actions(c):
             tasks.show_action(c, a["id"], f"That didn't work: {cut(detail, 400) or type(e).__name__}\nTap again to retry.\n\n")
 
 
+def serve(c):
+    """Publish what you approved and look at GitHub. No AI, so it never waits for the worker."""
+    if kv(c, "stopped") == "1":
+        return
+    run_actions(c)
+    if time.time() - float(kv(c, "watched") or 0) > 290:
+        kv(c, "watched", time.time())
+        try:
+            tasks.watch(c)           # ponytail: taps wait these few seconds, move to its own process if that is felt
+        except Exception as e:
+            complain(c, "checking GitHub", e)
+
+
 def work():
     """One pass over everything that is waiting. Reaching a limit is normal: it keeps its place and continues later."""
     held = lock("work")
@@ -286,16 +304,6 @@ def work():
 def jobs(c):
     (core.DATA / "work.pid").write_text(str(os.getpgrp()))
     stopped = lambda: kv(c, "stopped") == "1"
-    if stopped():
-        return
-    run_actions(c)
-    if time.time() - float(kv(c, "watched") or 0) > 290:
-        kv(c, "watched", time.time())
-        try:
-            tasks.watch(c)
-        except Exception as e:
-            complain(c, "checking GitHub", e)
-    # Comments, CI and your taps are handled above even while waiting, because they need no AI.
     if stopped() or time.time() < float(kv(c, "paused_until") or 0):
         return
     tasks.advance(c, stopped)
@@ -326,6 +334,18 @@ def jobs(c):
             raise
         except Exception as e:
             complain(c, r["name"], e)
+    # Last but one in line: research went first, so a project that bans AI is never installed.
+    for r in c.execute("SELECT substr(k,6) name FROM kv WHERE k LIKE 'prep:%' AND v='1'").fetchall():
+        if stopped():
+            return
+        kv(c, "prep:" + r["name"], "0")
+        try:
+            tasks.prepare_repo(c, r["name"])
+        except Paused:
+            kv(c, "prep:" + r["name"], "1")
+            raise
+        except Exception as e:
+            complain(c, f"installing {r['name']}", e)
     if time.localtime().tm_wday == 6 and kv(c, "retro_day") != time.strftime("%Y-%m-%d") and not stopped():
         try:
             core.check_limits(c, new_work=True)
@@ -337,12 +357,48 @@ def jobs(c):
             complain(c, "the weekly review", e)
 
 
-def tick():
+def backup(c):
+    """One copy of the database a day, the last 7 kept."""
+    d = core.DATA / "backups"
+    d.mkdir(exist_ok=True)
+    f = d / time.strftime("pilot-%Y-%m-%d.db")
+    if f.exists():
+        return
+    tmp = f.with_suffix(".tmp")
+    copy = sqlite3.connect(tmp)
+    c.backup(copy)
+    copy.close()
+    tmp.rename(f)
+    for old in sorted(d.glob("pilot-*.db"))[:-7]:
+        old.unlink()
+
+
+def listen():
+    """Never does anything slow itself, so your taps are answered while AI is working. launchd restarts it if it dies."""
     held = lock("tick")
     if not held:
-        return
-    c = db()
-    for u in core.tg("getUpdates", offset=int(kv(c, "offset") or 0), timeout=0, allowed_updates=["message", "callback_query"]):
+        return time.sleep(5)
+    subprocess.Popen(["caffeinate", "-s", "-w", str(os.getpid())])      # on power the Mac doesn't sleep while we run
+    c, home = db(), Path(__file__).parent
+    started = home.stat().st_ino
+    while home.exists() and home.stat().st_ino == started:      # new code was put in place: leave, launchd starts it
+        try:
+            one_round(c, wait=25)
+            (core.DATA / "listen.beat").touch()
+        except Exception:
+            c.rollback()
+            traceback.print_exc()    # no message from here: usually the network is down, and the guard watches for longer trouble
+            time.sleep(10)
+
+
+def tick():
+    held = lock("tick")
+    if held:
+        one_round(db())
+
+
+def one_round(c, wait=0):
+    for u in core.tg("getUpdates", offset=int(kv(c, "offset") or 0), timeout=wait, allowed_updates=["message", "callback_query"]):
         try:
             handle(c, u)
         except Exception:
@@ -353,8 +409,10 @@ def tick():
         kv(c, "now", "[]")
         idle.close()
     card(c)
+    backup(c)
     if kv(c, "stopped") == "1":
         return
+    serve(c)
     today = time.strftime("%Y-%m-%d")
     if time.localtime().tm_hour >= DAILY_HOUR and kv(c, "daily") != today:
         kv(c, "daily", today)
@@ -369,6 +427,8 @@ def tick():
     log = core.DATA / "work.log"
     if log.exists() and log.stat().st_size > 5_000_000:
         log.unlink()
+    if not idle:
+        return                  # a worker is already running
     with open(log, "a") as f:
         subprocess.Popen([sys.executable, "-B", __file__, "work"], stdout=f, stderr=f, stdin=subprocess.DEVNULL, start_new_session=True)
 
@@ -383,12 +443,13 @@ def install():
         "StandardErrorPath": str(core.DATA / "tick.log"), "StandardOutPath": str(core.DATA / "tick.log")}))
     subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
     subprocess.run(["launchctl", "bootstrap", f"gui/{os.getuid()}", str(PLIST)], check=True)
-    print("Running every minute.")
+    print("Running. The guard starts the listener within a minute.")
 
 
 def uninstall():
-    subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{LABEL}"], capture_output=True)
-    PLIST.unlink(missing_ok=True)
+    for label in (LABEL, "local.opensourcery.listen"):          # the guard first, or it would start the listener again
+        subprocess.run(["launchctl", "bootout", f"gui/{os.getuid()}/{label}"], capture_output=True)
+        PLIST.with_name(f"{label}.plist").unlink(missing_ok=True)
     print("Schedule removed.")
 
 
@@ -396,5 +457,5 @@ if __name__ == "__main__":
     def test():
         import selftest
         selftest.main()
-    {"tick": tick, "work": work, "test": test, "install": install, "uninstall": uninstall}.get(
+    {"listen": listen, "tick": tick, "work": work, "test": test, "install": install, "uninstall": uninstall}.get(
         sys.argv[1] if len(sys.argv) > 1 else "", lambda: print(__doc__))()
