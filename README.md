@@ -41,14 +41,30 @@ Small fixes skip the "ask first" step unless the project wants an issue first.
 /usr/bin/python3 pilot.py uninstall   # stop running
 ```
 
-Needs Docker Desktop running, `gh` signed in, and `claude` signed in.
+Needs Docker Desktop running, `gh` signed in, and `claude` signed in. Codex (inside the ChatGPT app, signed in) is
+used too when it is there.
+
+## Who does what
+
+| Role | Work | Order of models |
+|---|---|---|
+| Think | Ideas, a project's AI rules, weekly review, what the Engineer couldn't do | Claude Opus, GPT-6.3 Astra |
+| Engineer | Code, tests, texts for people | Claude Sonnet, GPT-6.2 Sol, Opus, Astra |
+| Review | Judging the finished change, another model than the writer | Opus, Astra |
+| Small | Sorting comments | Claude Haiku, GPT-6 Luna |
+
+The first model whose company is under its limit gets the work. Before a company is used, and after every update of its
+tool, it has to show that it cannot read or write outside its folder. A task stops after two failed rounds with the
+Engineer and two with the Think model, or at 45 minutes or $4.
 Tokens live in the macOS Keychain: `oss-pilot-telegram`, and optionally `oss-pilot-discord`.
 Limits, models and your Telegram ID are at the top of `core.py`. Logs and state are in `data/`, with a copy of the
 database for each of the last 7 days in `data/backups/`.
 
 ## Files
 
-- `core.py`: storage, Telegram, GitHub, and the locked-down AI runner
+- `core.py`: storage, Telegram, GitHub, git and each company's limit
+- `models.py`: the pool of models, how Claude Code and Codex are run, and the safety test
+- `mcpbox.py`: the one tool a writing model gets, to run commands in the task's container
 - `ideas.py`: project rules, research, ideas
 - `tasks.py`: coding, tests, review, PRs, replies, lessons
 - `pilot.py`: the listener, the worker, commands and buttons

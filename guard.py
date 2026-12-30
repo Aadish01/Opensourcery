@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PILOT_DATA") or ROOT / "data")
 LIVE, STATE = DATA / "live", DATA / "guard.json"
-FILES = ["core.py", "ideas.py", "tasks.py", "pilot.py", "selftest.py"]
+FILES = ["core.py", "models.py", "mcpbox.py", "ideas.py", "tasks.py", "pilot.py", "selftest.py"]
 OWNER_ID = 1180301554
 LISTENER = "local.opensourcery.listen"
 SILENT = 600           # seconds without a sign of life before the listener counts as hung

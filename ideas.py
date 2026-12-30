@@ -2,6 +2,7 @@
 import base64, json, re
 
 from core import *
+from models import ai
 import core
 
 MAX_IDEAS = 4
@@ -84,7 +85,7 @@ def read_policy(c, name, path):
     docs.update(linked_rules(said + local + list(docs.values())))
     if said:
         docs["maintainer comments"] = "\n\n".join(said)
-    p = claude(c, "policy", name, BUILD, "medium", f"""
+    p = ai(c, "policy", name, f"""
 Find this project's rules about AI or LLM generated contributions. Check CONTRIBUTING, AI policy files, PR and issue
 templates, code of conduct, AGENTS.md, README, and docs, and grep for AI, LLM, generative, Copilot, ChatGPT and Claude.
 stance: banned (includes "substantial" or autonomous-agent bans), disclose (any disclosure or tag required), allowed,
@@ -138,7 +139,7 @@ def propose(c, name):
     notes = [r["text"] for r in c.execute("SELECT text FROM notes WHERE repo=? ORDER BY id DESC LIMIT 30", (name,))]
     for ch in json.loads(c.execute("SELECT channels FROM repos WHERE name=?", (name,)).fetchone()["channels"]):
         notes += discord_messages(ch)
-    out = claude(c, "plan", name, PLAN, "high", f"""
+    out = ai(c, "plan", name, f"""
 You are choosing contributions for an outside contributor to this project. The repo is your working directory.
 First work out where the maintainers are heading from releases, milestones, merged PRs and discussions, and what they
 refuse from PRs closed without merging. Write that as `direction` in 2 short plain sentences.
@@ -174,7 +175,7 @@ DATA: {json.dumps({**data, "notes_from_owner_and_discord": notes})}""", IDEAS, p
 def revise(c, row):
     old = json.loads(row["body"])
     path = core.DATA / "repos" / row["repo"].replace("/", "__")
-    new = claude(c, "revise", row["repo"], PLAN, "medium", f"""
+    new = ai(c, "revise", row["repo"], f"""
 Revise this contribution idea to follow the owner's feedback. Check the code in the working directory first.
 Keep the evidence URLs. Keep the text short and plain.
 IDEA: {row['body']}

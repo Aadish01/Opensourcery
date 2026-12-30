@@ -7,7 +7,7 @@ selftest.py real         real AI and real Docker on a tiny sample project, costs
 import json, subprocess, sys, tempfile, time
 from pathlib import Path
 
-import core, ideas, pilot, tasks
+import core, ideas, models, pilot, tasks
 from core import OWNER_ID, db, digest, kv
 
 REPO = "acme/tinycalc"
@@ -82,14 +82,16 @@ class Killed(BaseException):
     """Stands in for the worker being killed: no except block runs on purpose."""
 
 
-def fake_claude(c, stage, repo, model, effort, prompt, schema, cwd, edit=False):
+def fake_ai(c, stage, repo, prompt, schema, cwd, edit=False, box=None, avoid=None, **limits):
     core.check_limits(c)
+    model = models.OPUS if stage in ("review", "rescue") else models.SONNET
     if INTERRUPT and INTERRUPT[0][0] == stage:
         if edit:
             (Path(cwd) / "half_done.py").write_text("broken")
         raise INTERRUPT.pop(0)[1]
     c.execute("INSERT INTO runs(stage,repo,model,usd,ok) VALUES(?,?,?,0,1)", (stage, repo, model))
     c.commit()
+    models.LAST = model
     if stage == "code":
         p = Path(cwd) / "tinycalc.py"
         p.write_text(p.read_text().replace("    return", "    if not numbers:\n        raise ValueError('empty')\n    return", 1))
@@ -98,7 +100,7 @@ def fake_claude(c, stage, repo, model, effort, prompt, schema, cwd, edit=False):
         p.write_text(p.read_text().replace("'empty'", "'average() needs at least one number'"))
     msg = json.loads(prompt.split("MESSAGES: ")[1].split("\n")[0]) if "MESSAGES: " in prompt else []
     return {"code": {"summary": "done"}, "recipe": {"image": "python:3.12-slim", "setup": "", "test": "python -m unittest", "lock": "", "left_out": []},
-            "review": {"verdict": "ship", "problems": [], "pr_title": "Fix average([])", "pr_body": "Fixes #7\nCo-authored-by: X <x@y>",
+            "review": {"blockers": [], "doubts": [], "pr_title": "Fix average([])", "pr_body": "Fixes #7\nCo-authored-by: X <x@y>",
                        "commit_message": "Fix average([])\n\nCo-Authored-By: X <x@y>", "before": "It crashes.", "after": "It explains.",
                        "commit_disclosure": "", "pr_disclosure": "Written with help from Claude."},
             "draft": {"title": "", "text": "Would you like a fix?"},
@@ -125,7 +127,8 @@ def main(real=False):
 
     fakes = {"gh": w.gh, "gh_write": w.gh_write, "sync": lambda name: up, "send_file": lambda n, d, cap="": w.files.append(d)}
     if not real:
-        fakes["claude"] = fake_claude
+        fakes["ai"] = fake_ai
+        core.COMPANIES = ("claude",)
         fakes["docker"] = lambda *a, **k: (0, "ok")
         fakes["inside"] = lambda *a, **k: (0, "ok")
     for mod in (core, tasks, ideas):
@@ -174,13 +177,13 @@ def main(real=False):
         [{"merged_at": None, "number": 3}] if "/pulls?" in path else
         [{"html_url": "u", "author_association": "MEMBER", "body": "Closing as unattended AI. " + link}] if "/issues/3/" in path else
         {"content": base64.b64encode(b"AI use must be disclosed in every PR.").decode()} if "acme/other/contents/CONTRIBUTING.rst" in path else default)
-    old_claude, ideas.claude = ideas.claude, lambda *a, **k: dict(answer)
+    old_ai, ideas.ai = ideas.ai, lambda *a, **k: dict(answer)
     assert not ideas.read_policy(c, REPO, up)["verified"], "AI is mentioned but no rule was found: stop"
     answer = {"stance": "disclose", "quote": "AI use must be disclosed in every PR.", "file": "acme/other:CONTRIBUTING.rst"}
     assert ideas.read_policy(c, REPO, up)["verified"]
     answer["quote"] = "AI use is welcome without disclosure."
     assert not ideas.read_policy(c, REPO, up)["verified"], "a made-up quote is caught"
-    ideas.gh, ideas.claude = real_gh, old_claude
+    ideas.gh, ideas.ai = real_gh, old_ai
     c.execute("UPDATE repos SET policy=?", (json.dumps(POLICY),))
 
     # Idea approval: strangers and old buttons don't count, and a decision is final.
@@ -223,7 +226,7 @@ def main(real=False):
     step("await_pr"); assert len(w.writes) == 1
     assert not w.files and "diff --git" not in str(w.sent) and "+++" not in str(w.sent), "no code in Telegram unless asked"
     ready = next(m for m, k in reversed(w.sent) if any(b["text"] == "Open PR" for b in k))
-    assert "Old: " in ready and "New: " in ready and len(ready.splitlines()) <= 5
+    assert "Old: " in ready and "New: " in ready and len(ready.splitlines()) <= 6
     go("/code 1"); assert "diff --git" in w.files[-1]
     assert "half_done" not in w.files[-1], "half-finished edits from an interrupted step are dropped"
 
@@ -249,7 +252,7 @@ def main(real=False):
     c.execute("UPDATE repos SET policy=?", (json.dumps(POLICY),)); c.commit()
     pr = next(f for p, f in w.writes if p.endswith("/pulls"))
     refs = lambda: subprocess.run(["git", "-C", str(core.DATA / "fork.git"), "log", "--all", "--format=%an <%ae>%n%B"], capture_output=True, text=True).stdout
-    assert "co-authored-by" not in (ready + pr["body"] + refs()).lower() and "The PR says Claude helped" in ready, "disclosed, no co-author"
+    assert "co-authored-by" not in (ready + pr["body"] + refs()).lower() and "The PR says AI helped" in ready, "disclosed, no co-author"
     assert "5+me@users.noreply.github.com" in refs()
     go(tap=button("I sent it")); step("live")
 
@@ -338,7 +341,118 @@ def main(real=False):
         w.pr = {**w.pr, "state": "closed", "merged": False}
         tasks.watch(c)
     assert kv(c, "stopped") == "1"
+    pool(c)
+    checks(c)
     print("selftest passed")
+
+
+def pool(c):
+    """Which model gets the work, without calling any."""
+    real = core.COMPANIES, core.blocked, models.safe
+    used, unsafe = {"claude": 0, "codex": 0}, set()
+    core.COMPANIES = ("claude", "codex")
+    core.blocked = lambda c, company, new_work=False: ("full", time.time() + 60) if used[company] >= core.limits(c)[0 if new_work else 1] else None
+    models.safe = lambda c, company: company not in unsafe
+    try:
+        low, high = core.limits(c)
+        assert models.pick(c, "engineer") == models.SONNET and models.pick(c, "think") == models.OPUS
+        assert models.pick(c, "review", avoid=models.SONNET) == models.OPUS
+        assert models.pick(c, "review", avoid=models.OPUS) == models.ASTRA, "the reviewer is another model than the writer"
+        used["claude"] = low
+        assert models.pick(c, "engineer") == models.SOL, "a company under the lower mark goes first"
+        used["codex"] = low
+        assert models.pick(c, "engineer") == models.SONNET, "work under way may go up to the upper mark"
+        try:
+            models.pick(c, "think", new_work=True)
+            raise AssertionError("nothing new above the lower mark")
+        except core.Paused:
+            pass
+        used.update(claude=high, codex=0)
+        assert models.pick(c, "engineer") == models.SOL and models.pick(c, "review", avoid=models.ASTRA) == models.ASTRA
+        unsafe.add("codex")
+        try:
+            models.pick(c, "engineer")
+            raise AssertionError("a company that failed the safety test must not be used")
+        except RuntimeError:
+            pass
+    finally:
+        core.COMPANIES, core.blocked, models.safe = real
+    server = {"command": "py", "args": ["a", "b"]}
+    args = " ".join(models.codex_args("m", "low", "/w", False, server, "s", "o"))
+    for needed in ('approval_policy="never"', "network.enabled=false", '"."="read"', '"/tmp"="deny"', "project_doc_max_bytes=0",
+                   "--ignore-user-config", "--ignore-rules"):
+        assert needed in args, needed
+
+
+def checks(c):
+    """The script's own judgement: failed tests, skipped tests, reviewer blocks, rounds and the model order."""
+    log = "ok 1 - a\nnot ok 2 - adds numbers\nFAIL: test_x (mod.Case)\ntest engine::draws ... FAILED\n--- FAIL: TestGo (0.01s)\n✖ opens (12.5ms)\n"
+    assert tasks.failing(log) == {"adds numbers", "test_x (mod.Case)", "engine::draws", "TestGo", "opens"}, tasks.failing(log)
+    for f in ("test_a.py", "a/tests/b.rs", "x.test.ts", "pkg/y_test.go", "src/FooTest.java"):
+        assert tasks.TESTFILE.search(f), f
+    assert not tasks.TESTFILE.search("src/contest.py") and not tasks.TESTFILE.search("src/latest/a.ts")
+
+    real = tasks.tgit, tasks.close_box, tasks.ready, tasks.inside
+    diff = ("+++ b/test_a.py\n-    assert add(1, 2) == 3\n+@unittest.skip('later')\n+++ b/a.py\n+x.skip(1)\n")
+    tasks.tgit = lambda t, *a: "D\0old_test.go\0M\0test_a.py\0" if "--name-status" in a else diff
+    try:
+        found = tasks.weakened({})
+        assert len(found) == 3 and "Deleted" in found[0] and "Changed or removed a check" in found[1] and "Skips" in found[2], found
+    finally:
+        tasks.tgit = real[0]
+    tasks.close_box, tasks.ready = lambda t: None, lambda t, r: (True, "")
+    tasks.inside = lambda t, cmd, **k: ({"fails": 1, "passes": 0, "typo": 127}[cmd], "boom")
+    try:
+        block = lambda kind, why, line="", command="": {"kind": kind, "why": why, "line": line, "command": command}
+        blockers = [block("wrong", "real", command="fails"), block("wrong", "not shown", command="passes"), block("wrong", "bad command", command="typo"),
+                    block("unneeded", "extra", line="+import os"), block("rule", "invented", line="import sys")]
+        real_ones, doubts = tasks.confirm({}, {}, blockers, "+++ b/a.py\n+import os\n x = 1\n")
+        assert [r.split("\n")[0] for r in real_ones] == ["real", "extra"] and doubts == ["not shown", "bad command", "invented"], (real_ones, doubts)
+    finally:
+        tasks.close_box, tasks.ready, tasks.inside = real[1:]
+
+    s = {"level": 1, "fails": 0, "note": "", "phase": "test", "writers": [models.SONNET], "secs": 9, "usd": 1}
+    tasks.again(c, {"repo": REPO, "id": 9}, s, "one")
+    assert (s["level"], s["fails"], s["phase"]) == (1, 1, "build")
+    tasks.again(c, {"repo": REPO, "id": 9}, s, "two")
+    assert (s["level"], s["fails"]) == (2, 0), "two failed rounds bring in the stronger model"
+    tasks.again(c, {"repo": REPO, "id": 9}, s, "three")
+    keep, tasks.keep_place = tasks.keep_place, lambda c, t: None
+    try:
+        tasks.again(c, {"repo": REPO, "id": 9}, s, "four")
+        raise AssertionError("two more stop the task")
+    except RuntimeError as e:
+        assert "four" in str(e) and (s["level"], s["usd"]) == (1, 0)
+    finally:
+        tasks.keep_place = keep
+
+    c.execute("DELETE FROM events WHERE kind='model'")
+    for _ in range(5):
+        tasks.record(c, {"repo": REPO}, [models.SONNET, models.OPUS], True)
+    before = models.order(c, "engineer")
+    tasks.suggest_order(c)
+    a = c.execute("SELECT * FROM actions WHERE kind='order'").fetchone()
+    assert a and models.order(c, "engineer") == before, "a new order only changes with a tap"
+    c.execute("UPDATE actions SET status='doing' WHERE id=?", (a["id"],))
+    tasks.execute(c, c.execute("SELECT * FROM actions WHERE id=?", (a["id"],)).fetchone())
+    assert models.order(c, "engineer")[0] == models.OPUS
+
+    real_gh, gh_fake = tasks.gh, {"user": {"login": "me", "name": "", "id": 1}}
+    tasks.gh = lambda path, default=None: gh_fake.get(path.split("?")[0], default)
+    t = {"repo": REPO, "idea": {"evidence": [f"{URL}/issues/7"]}}
+    try:
+        gh_fake[f"repos/{REPO}/issues/7"], gh_fake[f"repos/{REPO}/pulls"] = {"state": "open", "assignees": []}, []
+        assert not tasks.taken(t)
+        gh_fake[f"repos/{REPO}/pulls"] = [{"user": {"login": "x"}, "title": "Related to #7", "body": None, "html_url": "u"}]
+        assert not tasks.taken(t), "only mentioning the issue is not fixing it"
+        gh_fake[f"repos/{REPO}/pulls"][0]["body"] = "Fixes #7"
+        assert "already fixes" in tasks.taken(t)
+        gh_fake[f"repos/{REPO}/issues/7"] = {"state": "open", "assignees": [{"login": "x"}]}
+        assert "assigned" in tasks.taken(t)
+        gh_fake[f"repos/{REPO}/issues/7"] = {"state": "closed", "assignees": []}
+        assert "closed" in tasks.taken(t)
+    finally:
+        tasks.gh = real_gh
 
 
 def box():
@@ -388,6 +502,22 @@ def box():
         assert not tasks.open_box(t, {**recipe, "setup": "touch /part; false"})[0]
         assert tasks.open_box(t, {**recipe, "setup": "test -e /part"}, keep=True)[0], "a failed install is continued, not repeated"
         assert tasks.docker("exec", tasks.box(t), "python3", "-c", "import socket; socket.create_connection(('1.1.1.1', 443), 3)", check=False)[0], "no network"
+
+        tasks.tgit(t, "reset", "-q", "--hard")
+        (core.DATA / "secret").write_text("outside")
+        state = core.DATA / "box.json"
+        state.write_text(json.dumps({"task": t, "recipe": recipe, "box": {}}))
+        ask = [{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, {"jsonrpc": "2.0", "method": "notifications/initialized"},
+               {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+               {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "run", "arguments": {
+                   "command": f"sleep 1; echo formatted > a.txt; echo n > new.txt; ln -sf {core.DATA}/secret package.json; cat gone.txt"}}}]
+        p = subprocess.run([sys.executable, "-B", str(Path(__file__).parent / "mcpbox.py"), str(core.DATA), str(state)],
+                           input="".join(json.dumps(m) + "\n" for m in ask), capture_output=True, text=True, timeout=120)
+        replies = [json.loads(line) for line in p.stdout.splitlines()]
+        assert [r["id"] for r in replies] == [1, 2, 3] and replies[1]["result"]["tools"][0]["name"] == "run", p.stdout + p.stderr
+        assert "exit code 0\nb" in replies[2]["result"]["content"][0]["text"], replies[2]
+        assert (src / "a.txt").read_text() == "formatted\n", "a command's change to a project file comes back"
+        assert not (src / "new.txt").exists() and (src / "package.json").read_text() == "one" and not (src / "package.json").is_symlink(), "and nothing else"
     finally:
         tasks.close_box(t)
         tasks.forget_image(t["repo"])
