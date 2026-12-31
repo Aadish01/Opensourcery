@@ -135,24 +135,63 @@ def now(c, text):
     card(c)
 
 
+STATES = {"ask": "sawal likh raha hoon", "await_ask": "aapke tap ka intezaar", "waiting": "maintainer ke jawab ka intezaar",
+          "queued": "line mein", "code": "ban raha hai", "await_pr": "PR card aapke tap ka intezaar mein", "live": "PR khula hai",
+          "respond": "PR ke comments dekh raha hoon", "await_reply": "jawab aapke tap ka intezaar mein", "failed": "ruk gaya"}
+STEPS = ("Taiyari (install)", "Code", "Tests", "Review", "PR card aapko")
+
+
+def on_battery():
+    """A sleeping Mac does nothing, and on battery it sleeps."""
+    try:
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    m = re.search(r"(\d+)%", out)
+    return f"🔋 Mac battery par hai ({m[1]}%). So gaya to kaam rukega, charger lagao." if m and "'Battery Power'" in out else ""
+
+
+def overview(c):
+    """What is going on, what comes next and whether you are needed: the same words on the pinned card and in /kaam."""
+    step = json.loads(kv(c, "now") or "[]")
+    paused, stopped = float(kv(c, "paused_until") or 0), kv(c, "stopped") == "1"
+    if stopped:
+        head = f"⏸ RUKA HUA {time.strftime('%H:%M')} - /chalu bhejo"
+    elif paused > time.time():
+        head = "⏳ AI limit ka intezaar, " + time.strftime("%a %H:%M", time.localtime(paused)) + " tak"
+    else:
+        head = f"Chalu hai {time.strftime('%H:%M')}"
+    taps = c.execute("SELECT (SELECT count(*) FROM actions WHERE status='pending') + (SELECT count(*) FROM ideas WHERE status='pending') n").fetchone()["n"]
+    out = [head, f"👉 Aapko: {taps} cheez tap karni hai (/kaam)" if taps else "👉 Aapko abhi kuch nahi karna", on_battery()]
+    doing = f"{step[0].rsplit(' - ', 1)[0]} ({int((time.time() - step[1]) / 60)} min se)" if step else ""
+    shown = False
+    for r in c.execute("SELECT t.state, t.data, t.repo, i.body FROM tasks t JOIN ideas i ON i.id=t.idea "
+                       "WHERE t.state NOT IN ('dropped','merged','closed') AND t.repo NOT IN "
+                       "(SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1') ORDER BY t.id").fetchall():
+        data = json.loads(r["data"])
+        s = data.get("step")
+        here = bool(step) and step[0].endswith(r["repo"])
+        out.append(f"\n{cut(json.loads(r['body'])['title'], 70)}\n({r['repo'].split('/')[1]})")
+        if r["state"] == "code" and s:
+            at = {"build": 1, "test": 2, "review": 3}[s["phase"]] if s["ready"] else 0
+            out += [f"{'✅' if n < at else ('⏸' if stopped or paused > time.time() else '🔄') if n == at else '⬜'} {name}"
+                    for n, name in enumerate(STEPS)]
+            if s.get("fails"):
+                out.append(f"↩️ Tests ya review ne {s['fails']} baar wapas bheja, theek kar raha hai")
+            if here:
+                out.append(f"Abhi: {doing}")
+                shown = True
+        else:
+            out.append(f"{STATES.get(r['state'], r['state'])} {data.get('pr_url', '')}".strip())
+    if doing and not shown:          # research, installing a new repo and so on
+        out.append(f"\nAbhi: {step[0]} ({int((time.time() - step[1]) / 60)} min se)")
+    return "\n".join(x for x in out if x)
+
+
 def card(c):
     """One pinned message that edits itself, so progress never makes the phone buzz."""
-    step = json.loads(kv(c, "now") or "[]")
-    paused = float(kv(c, "paused_until") or 0)
-    if kv(c, "stopped") == "1":
-        head = "ruka hua hai, /chalu bhejo"
-    elif paused > time.time():
-        head = "AI limit ka intezaar, tab tak: " + time.strftime("%a %H:%M", time.localtime(paused))
-    else:
-        head = f"{step[0]} ({int((time.time() - step[1]) / 60)} min)" if step else "khaali"
-    open_tasks = c.execute("SELECT t.id, t.state, t.repo, i.body FROM tasks t JOIN ideas i ON i.id=t.idea "
-                           "WHERE t.state NOT IN ('dropped','merged','closed') ORDER BY t.id DESC LIMIT 5").fetchall()
-    taps = c.execute("SELECT (SELECT count(*) FROM actions WHERE status='pending') + (SELECT count(*) FROM ideas WHERE status='pending') n").fetchone()["n"]
-    text = "\n".join([f"Chalu hai {time.strftime('%H:%M')}", f"Abhi: {head}"]
-                     + [f"- {r['repo'].split('/')[1]}: {cut(json.loads(r['body'])['title'], 60)} [{r['state']}]" for r in open_tasks]
-                     + [f"Aapke tap ka intezaar: {taps}",
-                        *[f"{co.title()} limit: " + (", ".join(f"{k} {v['pct']}%" for k, v in usage(c, co).items()) or "abhi padhi nahi")
-                          for co in COMPANIES]])
+    text = "\n".join([overview(c), "", *[f"{co.title()} limit: " + (", ".join(f"{k} {v['pct']}%" for k, v in usage(c, co).items())
+                                                                   or "abhi padhi nahi") for co in COMPANIES]])
     try:
         mid = kv(c, "card")
         if mid:
