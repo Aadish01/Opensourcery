@@ -274,7 +274,7 @@ def gh_all(path):
     """Every page of a list. GitHub gives at most 100 at a time, the oldest first, so new comments are on the last page."""
     out = []
     for page in range(1, 31):
-        got = gh(f"{path}?per_page=100&page={page}")
+        got = gh(f"{path}{'&' if '?' in path else '?'}per_page=100&page={page}")
         out += got
         if len(got) < 100:
             break

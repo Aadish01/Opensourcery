@@ -204,6 +204,15 @@ def main(real=False):
     answer["quote"] = "AI use is welcome without disclosure."
     assert not ideas.read_policy(c, REPO, up)["verified"], "a made-up quote is caught"
     ideas.gh, ideas.ai = real_gh, old_ai
+
+    # No idea is a valid answer, but it says why.
+    keep = ideas.read_policy, ideas.research, ideas.ai
+    ideas.read_policy, ideas.research = lambda *a: POLICY, lambda name: {}
+    for found, said in (([], "#66 kisi aur ke paas hai"), ([{**IDEA, "evidence": ["https://github.com/a/b/issues/1"]}], "")):
+        ideas.ai = lambda *a, **k: {"direction": "d", "ideas": found, "skipped": said}
+        ideas.propose(c, REPO)
+        assert "koi accha idea nahi" in w.sent[-1][0] and (said or "link asli nahi") in w.sent[-1][0], w.sent[-1][0]
+    ideas.read_policy, ideas.research, ideas.ai = keep
     c.execute("UPDATE repos SET policy=?", (json.dumps(POLICY),))
 
     # Idea approval: strangers and old buttons don't count, and a decision is final.
@@ -562,7 +571,7 @@ def checks(c):
     assert models.order(c, "engineer")[0] == models.OPUS
 
     real_gh, gh_fake = tasks.gh, {"user": {"login": "me", "name": "", "id": 1}}
-    tasks.gh = lambda path, default=None: gh_fake.get(path.split("?")[0], default)
+    tasks.gh = core.gh = lambda path, default=None: gh_fake.get(path.split("?")[0], default)
     t = {"repo": REPO, "idea": {"evidence": [f"{URL}/issues/7"]}}
     try:
         gh_fake[f"repos/{REPO}/issues/7"], gh_fake[f"repos/{REPO}/pulls"] = {"state": "open", "assignees": []}, []
@@ -576,7 +585,7 @@ def checks(c):
         gh_fake[f"repos/{REPO}/issues/7"] = {"state": "closed", "assignees": []}
         assert "closed" in tasks.taken(t)
     finally:
-        tasks.gh = real_gh
+        tasks.gh = core.gh = real_gh
 
 
 def phone(c, w):

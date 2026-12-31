@@ -11,7 +11,7 @@ POLICY = obj(stance={"enum": ["banned", "disclose", "allowed", "unstated"]}, quo
 IDEA = obj(title=S, kind={"enum": ["bug", "feature", "performance", "refactor", "docs", "design", "tests"]},
            problem=S, approach=S, files=LIST, evidence=LIST, value=SCORE, merge_chance=SCORE,
            size={"enum": ["small", "medium", "large"]}, risk=S, ask_first=B)
-IDEAS = obj(direction=S, ideas={"type": "array", "items": IDEA})
+IDEAS = obj(direction=S, skipped=S, ideas={"type": "array", "items": IDEA})
 
 
 def research(name):
@@ -23,8 +23,9 @@ def research(name):
                        "body": cut(i["body"], 900)}
     seen, issues = set(), []
     for sort in ("updated", "comments"):
-        for i in gh(f"repos/{name}/issues?state=open&sort={sort}&per_page=50"):
-            if "pull_request" not in i and i["html_url"] not in seen:
+        # The plain issues list mixes in pull requests: on a project with many of them, hardly any issue was left.
+        for i in gh(f"search/issues?q=repo:{name}+is:issue+is:open&sort={sort}&per_page=50")["items"]:
+            if i["html_url"] not in seen:
                 seen.add(i["html_url"])
                 issues.append(issue(i))
     merged, refused, outside = [], [], [0, 0]       # outsiders' PRs: merged, closed without
@@ -43,7 +44,7 @@ def research(name):
                   "stars": info["stargazers_count"], "last_push": info["pushed_at"]},
         "open_issues": issues, "merged_prs": merged, "closed_without_merge": refused,
         "outsider_prs": {"merged": outside[0], "closed_without_merge": outside[1]},
-        "open_prs": [{"url": p["html_url"], "title": p["title"]} for p in gh(f"repos/{name}/pulls?state=open&per_page=100")],
+        "open_prs": [{"url": p["html_url"], "title": p["title"]} for p in gh_all(f"repos/{name}/pulls?state=open")],
         "releases": [{"url": r["html_url"], "name": r["name"] or r["tag_name"], "notes": cut(r["body"], 1500)}
                      for r in gh(f"repos/{name}/releases?per_page=4")],
         "milestones": [{"url": m["html_url"], "title": m["title"], "text": cut(m["description"], 400)}
@@ -157,6 +158,8 @@ Rules:
 - Write direction, problem, approach and risk in simple Hinglish (Hindi in Roman letters, technical words in English),
   for someone reading on a phone: problem is what happens today, approach what will happen instead, one short sentence
   each. Describe behaviour, not code. risk is a few words. title stays in English.
+- skipped: if you propose none, tell this person in simple Hinglish, at most 4 short lines, which open issues you looked
+  at (with their number) and why each is not worth it now. Otherwise empty.
 - Notes may come from a private chat: use them to understand direction, never quote them.
 {lessons(c, name, use=True)}
 CONTRIBUTION POLICY: {json.dumps(policy)}
@@ -164,13 +167,16 @@ PAST IDEAS: {json.dumps(past)}
 DATA: {json.dumps({**data, "notes_from_owner_and_discord": notes})}""", IDEAS, path)
     known = urls_in(data)
     ideas = [i for i in out["ideas"][:MAX_IDEAS] if keep(i, known)]
+    lost = len(out["ideas"][:MAX_IDEAS]) - len(ideas)
+    end = f"{len(ideas)} idea(s) aa rahe hain." if ideas else "Abhi koi accha idea nahi mila.\nKyun: " + (
+        cut(out["skipped"], 700) or (f"{lost} idea mila tha, par uska saboot wala link asli nahi nikla." if lost else "wajah nahi batayi gayi."))
     rule = {"disclose": f"AI disclosure chahiye: {policy['disclosure_format']}", "allowed": "AI ki madad chalti hai",
             "unstated": "AI ka koi rule nahi mila"}[policy["stance"]]
     links = "\nYeh rules khud dekh lo, main padh nahi sakta: " + ", ".join(policy["external_policy_links"]) \
         if policy["external_policy_links"] else ""
     theirs = data.get("outsider_prs", {})
     odds = f"\nBahar walon ke haal ke PR: {theirs.get('merged', 0)} merge, {theirs.get('closed_without_merge', 0)} bina merge band."
-    say(f"{name}\n\nProject kis taraf ja raha hai: {out['direction']}\n\nAI rule: {rule}{links}{odds}\n\n{len(ideas)} idea(s) aa rahe hain.")
+    say(f"{name}\n\nProject kis taraf ja raha hai: {out['direction']}\n\nAI rule: {rule}{links}{odds}\n\n{end}")
     for n, i in enumerate(ideas):
         body = json.dumps(i, sort_keys=True)
         cur = c.execute("INSERT INTO ideas(repo,body,hash,status) VALUES(?,?,?,'pending')", (name, body, digest(body)))
