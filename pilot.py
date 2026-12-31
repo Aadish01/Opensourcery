@@ -17,9 +17,6 @@ import core, ideas, tasks
 COMMANDS = {"/kaam": "abhi kya chal raha hai", "/ideas": "ideas dekho ya naye dhundo", "/repos": "repos dekho ya hatao",
             "/roko": "sab roko", "/chalu": "dobara chalu karo"}
 HELP = "\n".join(f"{k} - {v}" for k, v in COMMANDS.items()) + "\nNaya repo jodne ke liye uska GitHub link bhej do. Baaki sab buttons se hota hai."
-STATES = {"ask": "sawal likh raha hoon", "await_ask": "aapke tap ka intezaar", "waiting": "maintainer ke jawab ka intezaar",
-          "queued": "line mein", "code": "ban raha hai", "await_pr": "aapke tap ka intezaar", "live": "PR khula hai",
-          "respond": "comments dekh raha hoon", "await_reply": "aapke tap ka intezaar", "failed": "ruk gaya"}
 REPO_RE = re.compile(r"(?:https?://github\.com/)?([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?/?$")
 LABEL = "local.opensourcery.tick"
 PLIST = Path.home() / "Library/LaunchAgents" / f"{LABEL}.plist"
@@ -207,12 +204,11 @@ def show_work(c):
             keys.append(button("Chhodo", f"t:drop:{tid}"))
         if r["state"] == "live":
             keys += [button("Samjhao", f"t:why:{tid}"), button("Code", f"t:code:{tid}")]
-        say(f"{json.loads(r['body'])['title']}\n{r['repo']} · {STATES.get(r['state'], r['state'])} {data.get('pr_url', '')}", keys or None, sound=False)
+        if keys:          # everything else is already in the summary at the end
+            say(f"{json.loads(r['body'])['title']}\n{r['repo']} · {STATES.get(r['state'], r['state'])} {data.get('pr_url', '')}", keys, sound=False)
     for a in c.execute("SELECT id FROM actions WHERE status='pending'").fetchall():
         tasks.show_action(c, a["id"])
-    if not rows:
-        say("Abhi koi kaam nahi chal raha. /ideas bhejo.")
-    say(status(c))
+    say(status(c) + ("" if rows else "\n\nAbhi koi kaam nahi chal raha. /ideas bhejo."))
 
 
 def decide(c, data):
@@ -286,17 +282,13 @@ def unstick(c, cmd, tid):
 
 
 def status(c):
-    out = ["RUKA HUA" if kv(c, "stopped") == "1" else "Chalu"]
+    out = [core.overview(c), "\nRepos:"]
     for r in active(c):
         n = c.execute("SELECT count(*) n FROM ideas WHERE repo=? AND status='pending'", (r["name"],)).fetchone()["n"]
-        out.append(f"\n{r['name']}: {n} idea(s) aapka intezaar mein" + (", research line mein" if r["want_run"] else ""))
-        for t in c.execute("SELECT * FROM tasks WHERE repo=? AND state NOT IN ('dropped','merged','closed')", (r["name"],)):
-            idea = json.loads(c.execute("SELECT body FROM ideas WHERE id=?", (t["idea"],)).fetchone()["body"])
-            out.append(f"  {idea['title']} - {STATES.get(t['state'], t['state'])} {json.loads(t['data']).get('pr_url', '')}")
+        out.append(f"{r['name']}: {n} idea(s) aapke intezaar mein" + (", research line mein" if r["want_run"] else ""))
     done = {r["state"]: r["n"] for r in c.execute("SELECT state, count(*) n FROM tasks GROUP BY state")}
     usd = c.execute("SELECT coalesce(sum(usd),0) s FROM runs WHERE created > datetime('now','-7 days')").fetchone()["s"]
-    waiting = c.execute("SELECT count(*) n FROM actions WHERE status='pending'").fetchone()["n"]
-    out.append(f"\nAapke tap ka intezaar: {waiting}\nMerge: {done.get('merged', 0)}, band: {done.get('closed', 0)}")
+    out.append(f"\nMerge: {done.get('merged', 0)}, band: {done.get('closed', 0)}")
     return "\n".join(out + [f"Pichhle 7 din ka Claude kharcha: ${usd:.2f} (API rate par)"])
 
 

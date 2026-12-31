@@ -458,12 +458,12 @@ if the project has no lockfile.
 {'The last try failed. If its install worked, return image and setup exactly as they were, that saves many minutes: ' + json.dumps(out) if out else ''}""", RECIPE, paths(t)[1])
         ok = have == (recipe["image"], recipe["setup"])
         if not ok:
-            now(c, f"Installing the project, try {n} of 3 - {t['repo']}")
+            now(c, f"Project install ho raha hai, try {n}/3 - {t['repo']}")
             ok, out = open_box(t, recipe, keep=last == recipe["image"])
             last = None if ok else recipe["image"]
             have = (recipe["image"], recipe["setup"]) if ok else None
         if ok:
-            now(c, f"Running its own tests before changing anything, try {n} of 3 - {t['repo']}")
+            now(c, f"Badlav se pehle project ke apne tests, try {n}/3 - {t['repo']}")
             ok, out = baseline(t, recipe)
         # The install works and the same few named tests keep failing before we changed anything: they are the project's own.
         # verify() compares every later failure with the untouched project, so they are named on the card and not counted.

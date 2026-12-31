@@ -10,12 +10,12 @@ ASTRA, SOL, LUNA = "codex:gpt-6.3-astra", "codex:gpt-6.2-sol", "codex:gpt-6-luna
 ROLES = {"think": [OPUS, ASTRA], "engineer": [SONNET, SOL, OPUS, ASTRA], "review": [OPUS, ASTRA], "small": [HAIKU, LUNA]}
 # stage: (role, effort, most USD one run may cost, what you see while it runs)
 STAGES = {
-    "policy": ("think", "medium", 0.5, "Checking the project's AI rules"), "plan": ("think", "high", 3, "Researching ideas"),
-    "revise": ("think", "medium", 1.5, "Revising an idea"), "recipe": ("engineer", "medium", 0.5, "Working out how to run the tests"),
-    "code": ("engineer", "medium", 3, "Writing code"), "rescue": ("think", "high", 4, "A stronger model is taking over"),
-    "review": ("review", "high", 2, "Reviewing the change"), "sort": ("small", "medium", 0.1, "Reading new comments"),
-    "reply": ("engineer", "high", 2, "Answering comments"), "draft": ("engineer", "low", 0.3, "Drafting a message"),
-    "retro": ("think", "high", 1.5, "Weekly review")}
+    "policy": ("think", "medium", 0.5, "Project ke AI rules padh raha hoon"), "plan": ("think", "high", 3, "Ideas dhundh raha hoon"),
+    "revise": ("think", "medium", 1.5, "Idea badal raha hoon"), "recipe": ("engineer", "medium", 0.5, "Tests chalane ka tarika nikal raha hoon"),
+    "code": ("engineer", "medium", 3, "AI code likh raha hai"), "rescue": ("think", "high", 4, "Bada model sambhal raha hai"),
+    "review": ("review", "high", 2, "Badlav ka review"), "sort": ("small", "medium", 0.1, "Naye comments padh raha hoon"),
+    "reply": ("engineer", "high", 2, "Comments ka jawab"), "draft": ("engineer", "low", 0.3, "Message likh raha hoon"),
+    "retro": ("think", "high", 1.5, "Hafte ka review")}
 NEW_WORK = ("policy", "plan", "retro")
 NAMES = {"claude": "Claude", "codex": "OpenAI Codex"}
 BOX_SERVER = Path(__file__).resolve().parent / "mcpbox.py"

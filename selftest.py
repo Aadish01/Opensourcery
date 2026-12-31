@@ -36,7 +36,7 @@ class World:
 
     def tg(self, method, **p):
         text = p.get("text", "")
-        if method == "sendMessage" and text.startswith("Chalu hai"):
+        if method == "sendMessage" and text.startswith("Chalu hai") and " limit: " in text:     # the pinned card
             self.cards += 1
             return {"message_id": 77}
         if method == "sendMessage" and text.startswith("🔨"):
@@ -333,6 +333,15 @@ def main(real=False):
     assert (one("SELECT status FROM ideas WHERE id=50"), one("SELECT state FROM tasks WHERE id=51"), one("SELECT state FROM tasks WHERE id=52")) == ("removed", "dropped", "live")
     go("/run"); assert one("SELECT want_run FROM repos WHERE name='acme/gone'") == 0 and "acme/gone" not in pilot.status(c)
     go("/remove nobody/here"); assert "list mein nahi" in w.sent[-1][0]
+    c.execute("INSERT INTO repos(name) VALUES('acme/seen')")
+    c.execute("INSERT INTO ideas(id,repo,body,hash,status) VALUES(53,'acme/seen',?,'x','approved')", (body,))
+    c.execute("INSERT INTO tasks(id,idea,repo,state,data) VALUES(53,53,'acme/seen','code',?)", (json.dumps({"step": {"ready": True, "phase": "test"}}),))
+    core.kv(c, "stopped", "0"); core.kv(c, "now", json.dumps(["Tests - acme/seen", time.time() - 120]))
+    seen = core.overview(c)
+    assert "✅ Code\n🔄 Tests" in seen and "⬜ Review" in seen and "Abhi: Tests (2 min se)" in seen, seen
+    core.kv(c, "stopped", "1"); assert "RUKA HUA" in core.overview(c).splitlines()[0]
+    core.kv(c, "stopped", "0"); core.kv(c, "now", "[]")
+    c.execute("DELETE FROM tasks WHERE id=53"); c.execute("DELETE FROM ideas WHERE id=53"); c.execute("DELETE FROM repos WHERE name='acme/seen'"); c.commit()
     go("/add acme/gone"); assert "acme/gone" in pilot.status(c)
     c.execute("UPDATE repos SET want_run=0"); go("/run acme/Gone")
     assert [r["name"] for r in c.execute("SELECT name FROM repos WHERE want_run=1")] == ["acme/gone"], "/run with a name runs only that repo"
