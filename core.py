@@ -1,5 +1,5 @@
 """Shared plumbing: storage, Telegram, GitHub, git and the model runner."""
-import hashlib, json, os, re, shutil, sqlite3, subprocess, threading, time, traceback
+import fcntl, hashlib, json, os, re, shutil, sqlite3, subprocess, threading, time, traceback
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
@@ -136,9 +136,13 @@ def task_card(c, tid, title, line):
             traceback.print_exc()      # a missed progress update must never stop the work
 
 
+LANES = {"work": "now", "think": "now_think"}      # the two workers, and where each notes what it is doing
+LANE = "work"                                      # which of them this process is
+
+
 def now(c, text):
     """Record the current step and refresh the pinned message."""
-    kv(c, "now", json.dumps([text, time.time()]) if text else "[]")
+    kv(c, LANES[LANE], json.dumps([text, time.time()]) if text else "[]")
     if text:
         c.execute("INSERT INTO steps(text) VALUES(?)", (text,))
         c.execute("DELETE FROM steps WHERE id <= (SELECT max(id) FROM steps) - 500")
@@ -149,8 +153,32 @@ def now(c, text):
 STATES = {"ask": "sawal likh raha hoon", "await_ask": "aapke tap ka intezaar", "waiting": "maintainer ke jawab ka intezaar",
           "queued": "line mein", "code": "ban raha hai", "await_pr": "PR card aapke tap ka intezaar mein", "live": "PR khula hai",
           "respond": "PR ke comments dekh raha hoon", "await_reply": "jawab aapke tap ka intezaar mein", "failed": "ruk gaya"}
-BUSY = ("code", "await_pr", "live", "respond", "await_reply")       # one of these per repo at a time
+BUSY, SLOTS = ("code", "await_pr", "live", "respond", "await_reply"), 3       # at most 3 of these per repo at a time
 STEPS = ("Taiyari (install)", "Code", "Tests", "Review", "PR card aapko")
+
+
+def later(c, key):
+    """When work that met a dead internet or Docker is tried again. 0: it isn't waiting."""
+    at = json.loads(kv(c, "later:" + key) or "[0, 0]")[1]
+    return at if at > time.time() else 0
+
+
+def put_off(c, key):
+    """Try again by itself after 2, 4, 8... minutes. False once that has gone on for two hours: then it is your turn."""
+    n = json.loads(kv(c, "later:" + key) or "[0, 0]")[0] + 1
+    kv(c, "later:" + key, json.dumps([n, time.time() + 60 * 2 ** n] if n <= 6 else [0, 0]))
+    return n <= 6
+
+
+def temporary(e):
+    """The internet or Docker was away, so nothing is wrong with the work. Looks only at messages from our own tools: a
+    project's failing tests may well say "connection refused"."""
+    text = str((e.stderr if isinstance(e, subprocess.CalledProcessError) else e) or "")
+    if text.startswith("Docker isn't running"):
+        subprocess.run(["open", "-g", "-a", "Docker"], capture_output=True)
+        return True
+    ours = isinstance(e, subprocess.CalledProcessError) or re.match(r"GitHub |telegram |\w+ step failed: ", text)
+    return isinstance(e, subprocess.TimeoutExpired) or bool(ours and HICCUP.search(text))
 
 
 def on_battery():
@@ -165,7 +193,7 @@ def on_battery():
 
 def overview(c):
     """What is going on, what comes next and whether you are needed: the same words on the pinned card and in /kaam."""
-    step = json.loads(kv(c, "now") or "[]")
+    steps = {lane: s for lane, s in ((lane, json.loads(kv(c, k) or "[]")) for lane, k in LANES.items()) if s}
     paused, stopped = float(kv(c, "paused_until") or 0), kv(c, "stopped") == "1"
     if stopped:
         head = f"⏸ RUKA HUA {time.strftime('%H:%M')} - /chalu bhejo"
@@ -178,16 +206,14 @@ def overview(c):
             if fresh > time.time() >= paused and not stopped else "")
     taps = c.execute("SELECT (SELECT count(*) FROM actions WHERE status='pending') + (SELECT count(*) FROM ideas WHERE status='pending') n").fetchone()["n"]
     out = [head, f"👉 Aapko: {taps} cheez tap karni hai (/kaam)" if taps else "👉 Aapko abhi kuch nahi karna", late, on_battery()]
-    doing = f"{step[0].rsplit(' - ', 1)[0]} ({int((time.time() - step[1]) / 60)} min se)" if step else ""
-    shown = False
-    rows = c.execute("SELECT t.state, t.data, t.repo, i.body FROM tasks t JOIN ideas i ON i.id=t.idea "
+    since = lambda s: f"({int((time.time() - s[1]) / 60)} min se)"
+    rows = c.execute("SELECT t.id, t.state, t.data, t.repo, i.body FROM tasks t JOIN ideas i ON i.id=t.idea "
                      "WHERE t.state NOT IN ('dropped','merged','closed') AND t.repo NOT IN "
                      "(SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1') ORDER BY t.id").fetchall()
-    taken = {r["repo"] for r in rows if r["state"] in BUSY and not json.loads(r["data"]).get("stale")}
+    taken = [r["repo"] for r in rows if r["state"] in BUSY and not json.loads(r["data"]).get("stale")]
     for r in rows:
         data = json.loads(r["data"])
         s = data.get("step")
-        here = bool(step) and step[0].endswith(r["repo"])
         out.append(f"\n{cut(json.loads(r['body'])['title'], 70)}\n({r['repo'].split('/')[1]})")
         if r["state"] == "code" and s:
             at = {"build": 1, "test": 2, "review": 3}[s["phase"]] if s["ready"] else 0
@@ -195,14 +221,16 @@ def overview(c):
                     for n, name in enumerate(STEPS)]
             if s.get("fails"):
                 out.append(f"↩️ Tests ya review ne {s['fails']} baar wapas bheja, theek kar raha hai")
-            if here:
-                out.append(f"Abhi: {doing}")
-                shown = True
+            if steps.get("work", [""])[0].endswith(r["repo"]):
+                s = steps.pop("work")
+                out.append(f"Abhi: {s[0].rsplit(' - ', 1)[0]} {since(s)}")
         else:
-            why = ": is repo ka pehle wala PR khatam hone par shuru hoga" if r["state"] == "queued" and r["repo"] in taken else ""
+            why = "" if r["state"] != "queued" else f": is repo par {SLOTS} PR pehle se khule hain" if taken.count(r["repo"]) >= SLOTS \
+                else ": abhi wala kaam khatam hote hi shuru" if "work" in steps or "code" in {x["state"] for x in rows} else ""
             out.append(f"{STATES.get(r['state'], r['state'])}{why} {data.get('pr_url', '')}".strip())
-    if doing and not shown:          # research, installing a new repo and so on
-        out.append(f"\nAbhi: {step[0]} ({int((time.time() - step[1]) / 60)} min se)")
+        if later(c, f"task {r['id']}"):
+            out.append("🔁 Internet ya Docker ki dikkat thi, " + time.strftime("%H:%M", time.localtime(later(c, f"task {r['id']}"))) + " par khud phir try karunga")
+    out += [f"\nAbhi: {s[0]} {since(s)}" for s in steps.values()]          # research, installing a new repo and so on
     return "\n".join(x for x in out if x)
 
 
@@ -254,7 +282,7 @@ def discord_messages(channel):
 
 
 # ---------- github and git ----------
-HICCUP = re.compile(r"connection (reset|refused|error)|ECONNRESET|ETIMEDOUT|overloaded|HTTP 50[234]|\b529\b|TLS handshake|no such host|i/o timeout", re.I)
+HICCUP = re.compile(r"connection (reset|refused|error)|ECONNRESET|ETIMEDOUT|timed out|resolve host|error connecting|unable to connect|network is (unreachable|down)|overloaded|HTTP 50[234]|\b529\b|TLS handshake|no such host|i/o timeout", re.I)
 
 
 def gh(path, default=None):
@@ -297,6 +325,14 @@ def git(*args):
 
 
 def sync(name):
+    """Our copy of a project at its newest version. One worker at a time, git allows no more."""
+    (DATA / "repos").mkdir(parents=True, exist_ok=True)
+    with open(DATA / "repos" / (name.replace("/", "__") + ".lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        return fetch_repo(name)
+
+
+def fetch_repo(name):
     path = DATA / "repos" / name.replace("/", "__")
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)

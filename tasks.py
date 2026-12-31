@@ -12,7 +12,8 @@ import core, models
 LABELS = {"pr": ("PR kholo", "Chhodo"), "comment": ("Post karo", "Chhodo"), "reply": ("Bhejo", "Ignore"),
           "discord": ("Bhej diya", "Skip"), "start": ("Code shuru karo", "Chhodo"), "lesson": ("Yaad rakho", "Nahi"),
           "order": ("Yeh order lo", "Rehne do"), "nudge": ("Reminder bhejo", "Rehne do")}
-QUIET_DAYS, FREE_DAYS = 14, 30      # no answer on a PR: offer a reminder, then free the repo for the next idea
+QUIET_DAYS, FREE_DAYS = 14, 30      # no answer on a PR: offer a reminder, then stop counting it
+ASK_DAYS = 7                        # no answer to a question on an issue: you decide whether to start without one
 TRUSTED, AUTO_ROUNDS = ("owner", "member", "collaborator", "contributor"), 3     # whose comment /auto may answer, and how often per PR
 NO_COAUTHOR = re.compile(r"^.*co-authored-by:.*$\n?", re.I | re.M)
 
@@ -801,10 +802,6 @@ DATA, the issues behind the idea: {talk}
 DIFF: {cut(diff(t), 150000)}""", REVIEW, paths(t)[1], avoid=writers[-1])
 
 
-def spent(c):
-    return c.execute("SELECT coalesce(sum(usd),0) s FROM runs").fetchone()["s"]
-
-
 def progress(c, t, n, text, s=None):
     left = ""
     if s:
@@ -829,6 +826,10 @@ def plain(detail):
     return next((words for pattern, words in PLAIN if re.search(pattern, detail, re.I)), "Ek anjaan gadbad hui.")
 
 
+def comments_wait(c):
+    return any(not later(c, f"task {r['id']}") for r in c.execute("SELECT id FROM tasks WHERE state='respond'").fetchall())
+
+
 def code(c, t):
     s, there = t.get("step"), paths(t)[1].exists()
     if s and there and "level" in s:
@@ -851,9 +852,11 @@ def code(c, t):
         keep_place(c, t)
     talk = discussion(t)
     while True:
+        if comments_wait(c):         # a maintainer goes first. This continues from its saved place right after
+            return close_box(t)
         if s["secs"] >= MINUTES * 60 or s["usd"] >= MOST_USD:
             give_up(c, t, s, s["note"] or "time or money ran out")
-        began, before = time.monotonic(), spent(c)
+        began, before = time.monotonic(), models.SPENT
         try:
             if s["phase"] == "build":
                 progress(c, t, 2, "Code likh raha hoon" if s["level"] == 1 else "Bada model kaam sambhal raha hai", s)
@@ -862,6 +865,8 @@ def code(c, t):
                     s["said"] = session(c, t, recipe, "code" if s["level"] == 1 else "rescue", engineer_prompt(c, t, recipe, talk, s), DONE,
                                         budget=max(0.3, MOST_USD - s["usd"]), timeout=max(300, int(MINUTES * 60 - s["secs"])))["summary"]
                 except RuntimeError as e:
+                    if temporary(e):
+                        raise               # no internet is not a failed try
                     failed = str(e)         # it ran out of time or money: what it wrote may still be good
                 if models.LAST and s["writers"][-1:] != [models.LAST]:
                     s["writers"].append(models.LAST)
@@ -892,7 +897,7 @@ def code(c, t):
                 keep_place(c, t)
         finally:
             s["secs"] += time.monotonic() - began
-            s["usd"] += spent(c) - before
+            s["usd"] += models.SPENT - before
             save(c, t)
     close_box(t)
     if t["policy"]["stance"] == "disclose" and not (r["commit_disclosure"] or r["pr_disclosure"]):
@@ -912,11 +917,11 @@ def code(c, t):
     t.pop("step", None)
     slug = re.sub(r"[^a-z0-9]+", "-", t["idea"]["title"].lower()).strip("-")[:40].strip("-")
     t["branch"] = f"{slug or 'change'}-{t['id']}"
-    save(c, t, "await_pr")
     if t["policy"].get("human_description"):
         body = ""
     keep_details(t, f"{r['pr_title']}\n\n{body}\n\n{d}")
     task_card(c, t["id"], t["idea"]["title"], "✅ Taiyar. Neeche card dekho.")
+    save(c, t, "await_pr")           # only now, so a crash before the card can't leave it waiting for a tap on nothing
     signed = ["PR kholo dabane se aapke naam par project ka DCO bhi sign hota hai."] if t["policy"].get("needs_signoff") else []
     offer(c, t["id"], "pr", "\n".join([f"TAIYAR - {t['repo']}: {r['pr_title']}", f"Pehle: {r['before']}", f"Ab: {r['after']}",
           f"{'Baaki tests' if any('isliye gina nahi' in n for n in s['notes']) else 'Tests'} paas, {'. '.join(notes)}." + (f" Yahan nahi chale: {cut('; '.join(recipe['left_out']), 200)}." if recipe.get("left_out") else "") + (" PR mein likha hai ki AI ne madad ki." if r["pr_disclosure"] or r["commit_disclosure"] else "")]
@@ -1039,8 +1044,9 @@ wrong or out of scope, say so politely and explain why instead. Replies are shor
 Never claim something you didn't do, and never deny or dodge a question about AI help: say {t.get('ai', 'Claude')} was used.
 You can run commands with the run tool, and remove a file with delete_file. The full test suite is run again after you finish, and replies are only sent if it
 passes, so don't mention running or not running tests. commit_message: one short imperative line about the code change, public, or empty.
-note_to_owner: private, one short Hinglish sentence, only if the author must check or decide something before this goes out,
-otherwise empty.
+note_to_owner: private, one short Hinglish sentence, only if this reply can't go out before the author decides something that
+you can't find out yourself. Otherwise empty: no reminders, no summary, and nothing about the PR's description, which a script
+already checked against the project's rules, AI disclosure included.
 before and after: private, one short plain Hinglish sentence each on how behaviour changes. Empty if no code changed.
 samjhao: private, at most 3 short Hinglish lines on what you changed and why. Replies and commit_message are in English.
 {todo}
@@ -1081,7 +1087,6 @@ MESSAGES: {json.dumps(inbox)}"""
         t["inbox"] = []
         say(f"{t['pr_url']}\nBhejne ko kuch nahi: {r['note_to_owner']}")
         return save(c, t, "live")
-    save(c, t, "await_reply")
     lines = [f"JAWAB - {t['pr_url']}"]
     for x in replies:
         lines += [f"{known[x['id']]['who']}: {cut(known[x['id']]['text'], 150)}", f"Aap: {x['text']}"]
@@ -1104,7 +1109,7 @@ MESSAGES: {json.dumps(inbox)}"""
             lines.append(f"Khud nahi bheja: {why}")
         else:
             t["auto_sent"] = t.get("auto_sent", 0) + 1
-            save(c, t)
+    save(c, t, "await_reply")
     offer(c, t["id"], "reply", "\n".join(lines), auto=auto, sha=sha, replies=replies)
 
 
@@ -1187,9 +1192,11 @@ def execute(c, a):
             else:
                 t["issue"], t["seen"] = p["number"], [r["id"]]
                 t["seen"] += [x["id"] for x in gh_all(f"{repo}/issues/{p['number']}/comments") if x["id"] < r["id"]]
+            t.pop("reminded", None)
         else:
             r = once(c, f"done:{a['id']}", lambda: gh_write("POST", f"{repo}/issues", title=p["title"], body=p["text"]))
             t["issue"], t["seen"] = r["number"], []
+        t["asked"] = time.time()
         save(c, t, "waiting")
         say(f"Post ho gaya: {r['html_url']}\nKoi jawab dega to bataunga.")
     elif kind == "pr":
@@ -1315,13 +1322,18 @@ def behind(t, head):
 
 def look(c, t, me):
     if t["state"] == "waiting":
-        new = new_comments(t, me)
-        save(c, t)
+        new, asked = new_comments(t, me), t.setdefault("asked", time.time())
         if new:
             t.setdefault("answers", []).extend(f"{m['who']}: {m['text']}" for m in new)
             save(c, t)
             offer_start(c, t)
-        return
+        elif time.time() - asked > ASK_DAYS * 86400 and not t.get("reminded"):
+            t["reminded"] = True
+            save(c, t)
+            rule = "\nDhyan do: is project ka rule hai ki pehle issue par haan milni chahiye." if t["policy"].get("issue_first") else ""
+            offer(c, t["id"], "start", f"{ASK_DAYS} din se issue par jawab nahi: https://github.com/{t['repo']}/issues/{t['issue']}\n"
+                                       f"{t['idea']['title']}\n\nBina jawab ke shuru karun?{rule}")
+        return save(c, t)
     pr = gh(f"repos/{t['repo']}/pulls/{t['pr']}")
     new = new_comments(t, me)
     for m in new:
@@ -1369,7 +1381,7 @@ def silence(c, t, pr, new):
         offer(c, t["id"], "nudge", f"{int(quiet)} din se koi jawab nahi: {t['pr_url']}\nYeh reminder bhejun?\n\n{text}", text=text)
     if quiet > FREE_DAYS and not t.get("stale"):
         t["stale"] = True
-        say(f"{FREE_DAYS} din se jawab nahi: {t['pr_url']}\nPR khula rahega aur dekhta rahunga, par {t['repo']} agle idea ke liye free hai.")
+        say(f"{FREE_DAYS} din se jawab nahi: {t['pr_url']}\nPR khula rahega aur dekhta rahunga, par ab {t['repo']} ke {SLOTS} khule PR mein nahi ginunga.")
     if pr.get("mergeable") is False and t.get("conflict") != t["pushed"]:
         t["conflict"] = t["pushed"]
         return [{"id": f"conflict-{t['pushed'][:12]}", "type": "conflict", "who": "GitHub",
@@ -1441,19 +1453,32 @@ def score(c):
 
 
 def busy(c, repo):
-    """One open PR per repo, not counting one that got no answer for 30 days."""
-    return any(not json.loads(r["data"]).get("stale") for r in c.execute(f"SELECT data FROM tasks WHERE repo=? AND state IN {BUSY}", (repo,)))
+    """At most 3 open PRs per repo, so nobody is flooded. One that got no answer for 30 days doesn't count."""
+    return sum(not json.loads(r["data"]).get("stale") for r in c.execute(f"SELECT data FROM tasks WHERE repo=? AND state IN {BUSY}", (repo,))) >= SLOTS
 
 
 BACK = {"await_ask": "ask", "await_pr": "code", "await_reply": "respond"}       # where a step that failed at its very end starts again
 
 
-def advance(c, stopped, fresh=True):
-    """Move every task forward one step. Maintainers' comments come first. fresh: whether new work may start."""
-    for row in c.execute("SELECT id FROM tasks WHERE state IN ('ask','queued','code','live','respond') ORDER BY state!='respond', id").fetchall():
-        if stopped():
+def nobodys_turn(c, states):
+    """A task that waits for your tap needs a card you can tap. If a crash left it without one, its last step is done again."""
+    for r in c.execute(f"""SELECT id FROM tasks WHERE state IN ({','.join('?' * len(states))}) AND id NOT IN (SELECT task FROM actions
+                           WHERE kind IN ('comment','pr','reply') AND status IN ('pending','approved','doing','reject','revise'))""", states).fetchall():
+        t = load(c, r["id"])
+        event(c, t["repo"], "lost_card", f"task {t['id']}", t["state"])
+        save(c, t, BACK[t["state"]])
+
+
+def advance(c, stopped, states, fresh=True):
+    """Move every task in these states forward one step. Maintainers' comments come first. fresh: whether new work may start."""
+    for row in c.execute(f"SELECT id, state FROM tasks WHERE state IN ({','.join('?' * len(states))}) ORDER BY state!='respond', id", states).fetchall():
+        if stopped() or (row["state"] in ("queued", "code") and comments_wait(c)):
             return
+        if later(c, f"task {row['id']}"):
+            continue
         t = load(c, row["id"])
+        if t["state"] != row["state"]:           # dropped or changed while the work before it was going on
+            continue
         try:
             if t["state"] == "ask" and mine(t, identity()[0]):
                 save(c, t, "queued")        # no need to ask yourself for permission
@@ -1470,6 +1495,7 @@ def advance(c, stopped, fresh=True):
                     discord_draft(c, t)
                 continue
             {"ask": ask, "code": code, "respond": respond}[t["state"]](c, t)
+            kv(c, f"later:task {row['id']}", "[0, 0]")
         except Paused:
             close_box(t)
             raise
@@ -1477,6 +1503,8 @@ def advance(c, stopped, fresh=True):
             traceback.print_exc()
             close_box(t)
             t = load(c, row["id"])
+            if temporary(e) and put_off(c, f"task {t['id']}"):
+                continue             # it keeps its place, and the pinned card says when it goes on
             t["failed_in"], t["want_discord"] = BACK.get(t["state"], t["state"]), False
             save(c, t, "live" if t.get("pr") else "failed")   # an open PR stays watched
             detail = (e.stderr or "") if isinstance(e, subprocess.CalledProcessError) else str(e)

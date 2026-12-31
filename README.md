@@ -11,8 +11,8 @@ idea [tap] > ask on the issue [tap] > maintainer answers [tap] > code, tests, re
   > open PR [tap] > you paste the Discord message > comments and CI > reply or fix [tap] > merged > lessons [tap]
 ```
 
-A listener is always on: it answers your taps in seconds, publishes what you approved and watches GitHub. A separate
-worker does the slow parts (AI and tests). The Mac doesn't sleep while it is on power. Every project is installed once
+A listener is always on: it answers your taps in seconds, publishes what you approved and watches GitHub. Two
+workers do the slow parts (AI and tests). The Mac doesn't sleep while it is on power. Every project is installed once
 and saved as a Docker image, so later changes start from it.
 
 The pinned Telegram message shows progress without notifying you. If it says "Chalu hai" with a time more than 10
@@ -90,7 +90,7 @@ To add a repo, send its GitHub link. Everything else is a button. The bot writes
 GitHub. It makes a sound only when you are needed, and none from 23:00 to 08:00 unless something is urgent.
 
 Each contribution has one card that updates itself. A card that needs you has "Samjhao", which explains the change in
-3 lines. A PR nobody answers gets you a reminder to send after 14 days, and stops blocking its repo after 30. A conflict
+3 lines. A PR nobody answers gets you a reminder to send after 14 days, and stops counting as open after 30. A conflict
 with the main branch is solved by merging and tested again, never by a force-push. Commits a maintainer adds to your branch
 are kept: the next change is built on top of them. Remarks from review bots on a line of code are looked at too, and those
 answers always wait for your tap.
@@ -98,6 +98,15 @@ answers always wait for your tap.
 If a project wants the PR description from a person, "Description likho" takes your words exactly as you send them. When a
 maintainer asks something on an issue, "Jawab likho" turns what you say, in any language, into a comment you see before it is
 posted.
+
+## When something is in the way
+
+- Up to 3 PRs can be open per repo, so waiting for a maintainer doesn't hold up the next idea.
+- Two workers run side by side: one builds and tests a change in Docker, the other looks for ideas and writes questions.
+- A maintainer's comment goes before a change that is being built. That change steps aside at its next step and continues after.
+- No internet, or Docker closed: it starts Docker, and tries again after 2, 4, 8... minutes. After two hours it asks you.
+- A question on an issue that nobody answers for 7 days comes back to you: start without an answer, or drop it.
+- A step that hasn't moved for 2 hours is stopped and continued from its saved place.
 
 At 60% of your AI limit no new work starts, but open PRs are still answered. At 80% everything waits for the reset.
 

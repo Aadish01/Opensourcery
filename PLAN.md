@@ -10,13 +10,15 @@ approval to PR. The goal is under 10 once a project is prepared.
 
 ## The design
 
-    Telegram  <-->  LISTENER  <-->  SQLite  <-->  WORKER  -->  AI (writes, reviews)
-    GitHub    <-->  no AI           one file       one task     Docker (runs tests)
+    Telegram  <-->  LISTENER  <-->  SQLite  <-->  BUILDER  -->  AI (writes, reviews), Docker (runs tests), one change at a time
+    GitHub    <-->  no AI           one file  <-->  THINKER  -->  AI (ideas, questions, texts), no Docker
 
 - **Listener:** answers taps in seconds, watches GitHub, publishes what you approved.
-- **Worker:** fixed steps in code, AI only where thinking is needed. Order: maintainers' comments, approved ideas, preparing
-  a new project, research.
+- **Two workers:** fixed steps in code, AI only where thinking is needed. The builder takes maintainers' comments first, then
+  approved ideas, then preparing projects. There is one, because Docker has memory for one project. The thinker never waits for it.
 - **SQLite:** every finished step is saved, so a crash or restart continues from there.
+- **Nothing waits for something that never comes.** Every open task is the bot's turn, yours with a card, or the maintainer's
+  with a time limit. No internet or no Docker is tried again by itself and is never counted as a failed try.
 
 | # | Step | Who |
 |---|---|---|
@@ -140,8 +142,8 @@ Larger changes and force-pushes go with fewer merges, a review with more [11].
 - Check a new repo first: AI rules, whether tests run here, how outsiders' PRs fare.
 - Prefer small changes that somebody asked for. Ask on the issue before anything bigger.
 - Fix failed CI, requested changes and conflicts, each push after your tap. Never force-push.
-- **A silent PR no longer blocks its repo.** After 14 days you get a reminder to send with one tap. After 30 days the repo is
-  free for the next idea.
+- **A silent PR no longer blocks its repo.** After 14 days you get a reminder to send with one tap. After 30 days it no
+  longer counts toward the 3 open PRs.
 
 **Done when** 3 of the first 5 decided PRs are merged.
 
@@ -162,7 +164,7 @@ Larger changes and force-pushes go with fewer merges, a review with more [11].
   `/auto` is on. The AI has no GitHub, Telegram or Discord access.
 - No co-author lines. A project's AI rules are followed: banned means skipped, and where a person must write
   the description, you write it.
-- One open PR per repo, not counting one that got no answer for 30 days. Everything pauses after two PRs in a row are
+- At most 3 open PRs per repo, not counting one that got no answer for 30 days. Everything pauses after two PRs in a row are
   closed unmerged.
 - Per company: nothing new above 60% of its limit, no work at all above 80%.
 - Bot in Hinglish, GitHub in English.

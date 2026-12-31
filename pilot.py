@@ -3,7 +3,8 @@
 
 pilot.py listen     always on: your messages and taps, publishing, GitHub. Starts the worker
 pilot.py tick       one round of the listener
-pilot.py work       do the waiting jobs that need AI or Docker
+pilot.py work       write and test the waiting changes, one at a time in Docker
+pilot.py think      ideas, questions and other texts, so they never wait for a change being built
 pilot.py test       self-test, no network and no AI
 pilot.py install    run the guard every minute with launchd, which keeps the listener running
 pilot.py uninstall  stop both
@@ -267,7 +268,7 @@ def remove(c, name):
     todo = [t for t in c.execute("SELECT id, state, data FROM tasks WHERE repo=? AND state NOT IN ('dropped','merged','closed')", (name,)).fetchall()]
     drop = [t for t in todo if not json.loads(t["data"]).get("pr")]
     if any(t["state"] == "code" for t in drop):
-        stop_worker()        # other repos continue from their saved place within a minute
+        stop_worker(("work",))        # other repos continue from their saved place within a minute
     kv(c, "off:" + name, "1")
     kv(c, "prep:" + name, "0")
     c.execute("UPDATE repos SET want_run=0 WHERE name=?", (name,))
@@ -298,7 +299,7 @@ def unstick(c, cmd, tid):
         return "Dobara try kar raha hoon."
     if cmd == "/drop" and row and row["state"] in ("failed", "queued", "waiting", "ask", "code"):
         if row["state"] == "code":
-            stop_worker()            # other work continues from its saved place within a minute
+            stop_worker(("work",))   # other work continues from its saved place within a minute
         c.execute("UPDATE tasks SET state='dropped' WHERE id=?", (tid,))
         c.execute("UPDATE actions SET status='replaced' WHERE task=? AND status IN ('pending','approved','revise')", (tid,))
         c.commit()
@@ -331,23 +332,25 @@ def lock(name):
         return None
 
 
-def stop_worker():
-    """Kill the running worker group. The held lock proves the saved pid is really ours."""
-    held = lock("work")
-    if held:
-        return held.close()
-    try:
-        os.killpg(int((core.DATA / "work.pid").read_text()), signal.SIGTERM)
-    except (OSError, ValueError):
-        pass
+def stop_worker(lanes=tuple(core.LANES)):
+    """Kill the running worker groups. The held lock proves the saved pid is really ours."""
+    for lane in lanes:
+        held = lock(lane)
+        if held:
+            held.close()
+            continue
+        try:
+            os.killpg(int((core.DATA / f"{lane}.pid").read_text()), signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
 
 
-def complain(c, what, e):
+def complain(c, what, e, every=6 * 3600):
     """Report a problem once every 6 hours, not every minute."""
     traceback.print_exc()
     detail = (e.stderr or "") if isinstance(e, subprocess.CalledProcessError) else str(e)
     key = "err:" + digest(what + type(e).__name__)
-    if time.time() - float(kv(c, key) or 0) > 6 * 3600:
+    if time.time() - float(kv(c, key) or 0) > every:
         kv(c, key, time.time())
         say(f"Dikkat ({what}): {cut(detail, 500) or type(e).__name__}", sound=True)
 
@@ -397,14 +400,18 @@ def serve(c):
             complain(c, "checking GitHub", e)
 
 
-def work():
+def work(lane="work"):
     """One pass over everything that is waiting. Reaching a limit is normal: it keeps its place and continues later."""
-    held = lock("work")
+    held = lock(lane)
     if not held:
         return
-    c = db()
+    core.LANE, c = lane, db()
     try:
-        jobs(c)
+        (core.DATA / f"{lane}.pid").write_text(str(os.getpgrp()))
+        stopped = lambda: kv(c, "stopped") == "1"
+        if not stopped() and time.time() >= float(kv(c, "paused_until") or 0):
+            fresh = time.time() >= float(kv(c, "paused_new") or 0)       # at the lower limit only new work waits, not your open PRs
+            (build if lane == "work" else think)(c, stopped, fresh)
     except Paused as e:
         key = "paused_new" if e.new_work else "paused_until"
         new = e.until > float(kv(c, key) or 0) + 60
@@ -419,13 +426,44 @@ def work():
         now(c, "")
 
 
-def jobs(c):
-    (core.DATA / "work.pid").write_text(str(os.getpgrp()))
-    stopped = lambda: kv(c, "stopped") == "1"
-    if stopped() or time.time() < float(kv(c, "paused_until") or 0):
-        return
-    fresh = time.time() >= float(kv(c, "paused_new") or 0)       # at the lower limit only new work waits, not your open PRs
-    tasks.advance(c, stopped, fresh)
+def build(c, stopped, fresh):
+    """Everything that needs Docker, one at a time: there is memory for one project."""
+    tasks.nobodys_turn(c, ("await_pr", "await_reply"))
+    tasks.advance(c, stopped, ("respond", "code", "queued"), fresh)
+    # Only once its AI rules are known, so a project that bans AI is never installed.
+    for r in c.execute("SELECT name FROM repos JOIN kv ON k='prep:' || name WHERE v='1' AND policy IS NOT NULL").fetchall() if fresh else []:
+        if stopped() or core.later(c, "prep " + r["name"]):
+            continue
+        kv(c, "prep:" + r["name"], "0")
+        try:
+            tasks.prepare_repo(c, r["name"])
+        except Paused:
+            kv(c, "prep:" + r["name"], "1")
+            raise
+        except Exception as e:
+            if core.temporary(e) and core.put_off(c, "prep " + r["name"]):
+                kv(c, "prep:" + r["name"], "1")
+            else:
+                complain(c, f"installing {r['name']}", e)
+    for r in c.execute("SELECT substr(k,6) name FROM kv WHERE k LIKE 'prep:%' AND v='2'").fetchall():
+        if stopped() or core.on_battery():       # heavy and never urgent
+            break
+        kv(c, "prep:" + r["name"], "0")
+        try:
+            tasks.refresh(c, r["name"])
+        except Exception:
+            traceback.print_exc()        # the next change installs it then
+
+
+def think(c, stopped, fresh):
+    """Everything that only reads and writes texts."""
+    if kv(c, "searching"):           # the last search was cut off by a stop or a restart
+        c.execute("UPDATE repos SET want_run=1 WHERE name=?", (kv(c, "searching"),))
+        kv(c, "searching", "")
+    for r in c.execute("SELECT * FROM ideas WHERE status='approved' AND id NOT IN (SELECT idea FROM tasks)").fetchall():
+        tasks.create(c, r)           # approved, but something broke before the work was noted
+    tasks.nobodys_turn(c, ("await_ask",))
+    tasks.advance(c, stopped, ("ask", "live"))
     for r in c.execute("SELECT * FROM ideas WHERE status='revise'").fetchall():
         if stopped():
             return
@@ -443,38 +481,28 @@ def jobs(c):
     for r in c.execute("SELECT name FROM repos WHERE want_run=1").fetchall():
         if stopped():
             return
+        if core.later(c, "ideas " + r["name"]):
+            continue
         core.check_limits(c, new_work=True)
         # Cleared first so a failure waits for /run instead of spending again every minute.
+        kv(c, "searching", r["name"])
         c.execute("UPDATE repos SET want_run=0, last_run=date('now','localtime') WHERE name=?", (r["name"],))
         c.commit()
         try:
             ideas.propose(c, r["name"])
+            kv(c, "later:ideas " + r["name"], "[0, 0]")
         except Paused:
             c.execute("UPDATE repos SET want_run=1 WHERE name=?", (r["name"],))
             c.commit()
             raise
         except Exception as e:
-            complain(c, r["name"], e)
-    # Last but one in line: research went first, so a project that bans AI is never installed.
-    for r in c.execute("SELECT substr(k,6) name FROM kv WHERE k LIKE 'prep:%' AND v='1'").fetchall():
-        if stopped():
-            return
-        kv(c, "prep:" + r["name"], "0")
-        try:
-            tasks.prepare_repo(c, r["name"])
-        except Paused:
-            kv(c, "prep:" + r["name"], "1")
-            raise
-        except Exception as e:
-            complain(c, f"installing {r['name']}", e)
-    for r in c.execute("SELECT substr(k,6) name FROM kv WHERE k LIKE 'prep:%' AND v='2'").fetchall():
-        if stopped() or core.on_battery():       # heavy and never urgent
-            break
-        kv(c, "prep:" + r["name"], "0")
-        try:
-            tasks.refresh(c, r["name"])
-        except Exception:
-            traceback.print_exc()        # the next change installs it then
+            if core.temporary(e) and core.put_off(c, "ideas " + r["name"]):
+                c.execute("UPDATE repos SET want_run=1 WHERE name=?", (r["name"],))
+                c.commit()
+            else:
+                complain(c, r["name"], e, every=0)       # you asked for this one, so you always hear how it ended
+        finally:                     # a killed worker never gets here, that is how the next one knows
+            kv(c, "searching", "")
     last = kv(c, "retro_day")
     late = last and last <= time.strftime("%Y-%m-%d", time.localtime(time.time() - 8 * 86400))     # the Mac was off on Sunday
     if (time.localtime().tm_wday == 6 or late) and last != time.strftime("%Y-%m-%d") and not stopped():
@@ -544,10 +572,16 @@ def one_round(c, wait=0):
             except RuntimeError:
                 pass
         kv(c, "offset", u["update_id"] + 1)
-    idle = lock("work")
-    if idle:                 # nothing is running, so clear a step left behind by a killed worker
-        kv(c, "now", "[]")
-        idle.close()
+    idle = []
+    for lane, key in core.LANES.items():
+        held = lock(lane)
+        if held:             # nothing is running, so clear a step left behind by a killed worker
+            kv(c, key, "[]")
+            held.close()
+            idle.append(lane)
+        elif hung(lane, kv(c, key)):
+            stop_worker((lane,))
+            say(f"Ek kaam {HUNG // 3600} ghante se ek hi jagah atka tha: {json.loads(kv(c, key) or '[0]')[0]}\nUse rok kar wahin se dobara shuru kar raha hoon.", sound=True)
     card(c)
     backup(c)
     if kv(c, "stopped") == "1":
@@ -556,12 +590,12 @@ def one_round(c, wait=0):
     today = time.strftime("%Y-%m-%d")
     if time.localtime().tm_hour >= DAILY_HOUR and kv(c, "daily") != today:
         kv(c, "daily", today)
-        # Only look for new ideas where nothing is waiting or in progress.
+        # Only look for new ideas where none is waiting for you and there is room for another PR.
         c.execute("""UPDATE repos SET want_run=1 WHERE last_run < date('now','localtime')
                      AND name NOT IN (SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1')
                      AND name NOT IN (SELECT repo FROM ideas WHERE status IN ('pending','revise'))
-                     AND name NOT IN (SELECT repo FROM tasks WHERE state NOT IN ('dropped','merged','closed','failed')
-                                      AND coalesce(json_extract(data,'$.stale'),0)=0)""")
+                     AND (SELECT count(*) FROM tasks WHERE repo=name AND state NOT IN ('dropped','merged','closed','failed')
+                          AND coalesce(json_extract(data,'$.stale'),0)=0) < ?""", (core.SLOTS,))
         c.execute("INSERT OR REPLACE INTO kv SELECT 'prep:' || name, '2' FROM repos WHERE recipe IS NOT NULL "
                   "AND name NOT IN (SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1')")
         c.commit()
@@ -570,10 +604,19 @@ def one_round(c, wait=0):
     log = core.DATA / "work.log"
     if log.exists() and log.stat().st_size > 5_000_000:
         log.unlink()
-    if not idle:
-        return                  # a worker is already running
     with open(log, "a") as f:
-        subprocess.Popen([sys.executable, "-B", __file__, "work"], stdout=f, stderr=f, stdin=subprocess.DEVNULL, start_new_session=True)
+        for lane in idle:
+            subprocess.Popen([sys.executable, "-B", __file__, lane], stdout=f, stderr=f, stdin=subprocess.DEVNULL, start_new_session=True)
+
+
+HUNG, STEPS = 2 * 3600, {}       # no single step takes this long: every AI run, test and download has its own time limit
+
+
+def hung(lane, step):
+    """Whether this worker has been at the very same step for hours. monotonic() stands still while the Mac sleeps."""
+    if STEPS.get(lane, ("",))[0] != step:
+        STEPS[lane] = (step, time.monotonic())
+    return json.loads(step or "[]") != [] and time.monotonic() - STEPS[lane][1] > HUNG
 
 
 def install():
@@ -605,5 +648,5 @@ if __name__ == "__main__":
     def test():
         import selftest
         selftest.main()
-    {"listen": listen, "tick": tick, "work": work, "test": test, "install": install, "uninstall": uninstall}.get(
+    {"listen": listen, "tick": tick, "work": work, "think": lambda: work("think"), "test": test, "install": install, "uninstall": uninstall}.get(
         sys.argv[1] if len(sys.argv) > 1 else "", lambda: print(__doc__))()
