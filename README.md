@@ -1,4 +1,8 @@
-# Opensourcery
+<p align=center><img src=assets/logo-banner.jpg alt=Opensourcery width=720></p>
+
+<h1 align=center>Opensourcery</h1>
+
+<p align=center>AI tool to find, build and look after open source contributions</p>
 
 A semi-autonomous pipeline for open-source contributions, run from your phone. It finds useful changes for a project,
 writes and tests them with Claude (and optionally Codex), has a second model review them, opens the pull request under
