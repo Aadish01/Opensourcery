@@ -1,6 +1,14 @@
 <p align=center><img src=assets/logo-banner.jpg alt=Opensourcery width=720></p>
 
-<h1 align=center>Opensourcery</h1>
+<p
+   align="center">
+  <img
+    src="assets/logo.jpg"
+    alt="Opensourcery-logo"
+    width="160"/>
+    </p>
+    
+  <h1 align=center>Opensourcery</h1>
 
 <p align=center>AI tool to find, build and look after open source contributions</p>
 
