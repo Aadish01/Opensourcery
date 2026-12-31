@@ -2,7 +2,7 @@
 
 A semi-autonomous pipeline for open-source contributions, run from your phone. It finds useful changes for a project,
 writes and tests them with Claude (and optionally Codex), has a second model review them, opens the pull request under
-your name and looks after it. Nothing public happens without your tap in Telegram.
+your name and looks after it. Nothing public happens without your tap in Telegram, unless you turn on `/auto` for replies to PR comments.
 
 **Runs on macOS only** (launchd, Keychain, Docker Desktop). Python standard library only, nothing to `pip install`.
 
@@ -61,6 +61,13 @@ Anything bigger than a small fix is asked about on the issue first.
 
 4. Send your bot the GitHub link of a project.
 
+## Replies without a tap
+
+With `/auto on`, a fix and its reply to a PR comment go out by themselves when all of this holds: the tests pass, the
+commenter belongs to the project, only files already in the PR changed, no test was weakened, the writing model has nothing
+for you to check, and a second model agrees. At most 3 times per PR. Anything else, and every merge conflict, still waits
+for your tap. You get a message saying what went out.
+
 ## Before you use it
 
 - The pull requests carry your name, so they are your responsibility. Read the card before you tap.
@@ -77,6 +84,7 @@ Anything bigger than a small fix is asked about on the issue first.
 | `/ideas` | Waiting ideas, or look for new ones |
 | `/repos` | Your repos: new ideas, or remove one |
 | `/roko`, `/chalu` | Stop everything, start again |
+| `/auto on`, `/auto off` | Answer PR comments without a tap (off by default) |
 
 To add a repo, send its GitHub link. Everything else is a button. The bot writes Hinglish on your phone and English on
 GitHub. It makes a sound only when you are needed, and none from 23:00 to 08:00 unless something is urgent.

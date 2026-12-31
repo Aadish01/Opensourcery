@@ -78,6 +78,11 @@ def command(c, text):
         return say("Phir se chalu.")
     if cmd == "/status":
         return say(status(c))
+    if cmd == "/auto":
+        if arg in ("on", "off"):
+            kv(c, "auto", "1" if arg == "on" else "0")
+        return say("Auto jawab chalu: PR ke comment ka fix aur reply saare checks paas hone par khud jayega, aur main batata rahunga. "
+                   "Band karne ko /auto off." if kv(c, "auto") == "1" else "Auto jawab band: har jawab aapke tap ke baad jayega. Chalu karne ko /auto on.")
     if cmd == "/code":
         return send_code(int(arg) if arg.isdecimal() else 0)
     if cmd == "/score":

@@ -158,7 +158,8 @@ Larger changes and force-pushes go with fewer merges, a review with more [11].
 
 ## Rules that never change
 
-- Nothing public without your tap on exactly that content. The AI has no GitHub, Telegram or Discord access.
+- Nothing public without your tap on exactly that content, except replies to PR comments that pass every check while
+  `/auto` is on. The AI has no GitHub, Telegram or Discord access.
 - No co-author lines. A project's AI rules are followed: banned means skipped, and where a person must write
   the description, you write it.
 - One open PR per repo, not counting one that got no answer for 30 days. Everything pauses after two PRs in a row are

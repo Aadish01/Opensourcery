@@ -13,6 +13,19 @@ TOOL = {"name": "run", "description": "Run a shell command in a Linux container 
         "inputSchema": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}
 
 
+DELETE = {"name": "delete_file", "description": "Remove one file from the project. Use it instead of emptying a file, which leaves an "
+          "empty file behind.", "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}
+
+
+def delete(state, path):
+    """Only a file the project has, under the exact name git gives it, so nothing outside the folder can be named."""
+    t = json.loads(state.read_text())["task"]
+    if path not in tasks.listing(t):
+        return f"{path} is not a file of the project. Give its path from the project's top folder."
+    (tasks.paths(t)[1] / path).unlink()
+    return f"deleted {path}"
+
+
 def call(state, command):
     s = json.loads(state.read_text())
     t = s["task"]
@@ -37,10 +50,11 @@ def main(data, state):
             reply["result"] = {"protocolVersion": m["params"].get("protocolVersion", "2025-06-18"),
                                "capabilities": {"tools": {}}, "serverInfo": {"name": "box", "version": "1"}}
         elif method in ("tools/list", "ping"):
-            reply["result"] = {"tools": [TOOL]} if method == "tools/list" else {}
+            reply["result"] = {"tools": [TOOL, DELETE]} if method == "tools/list" else {}
         elif method == "tools/call":
             try:
-                text, bad = call(Path(state), str(m["params"]["arguments"]["command"])), False
+                p, args = Path(state), m["params"]["arguments"]
+                text, bad = delete(p, str(args["path"])) if m["params"].get("name") == "delete_file" else call(p, str(args["command"])), False
             except Exception as e:
                 traceback.print_exc()
                 text, bad = f"could not run it: {e}", True
