@@ -1,14 +1,15 @@
 """Shared plumbing: storage, Telegram, GitHub, git and the model runner."""
-import hashlib, json, os, re, sqlite3, subprocess, threading, time, traceback
+import hashlib, json, os, re, shutil, sqlite3, subprocess, threading, time, traceback
 import urllib.error, urllib.parse, urllib.request
 from pathlib import Path
 
-os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + os.environ.get("PATH", "")
+os.environ["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + os.environ.get("PATH", "") + f":{Path.home()}/.local/bin"
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PILOT_DATA") or ROOT / "data")
-OWNER_ID = 1180301554          # the only Telegram user the bot obeys
 PROBE_MODEL = "claude-haiku-5-5"      # asks Claude how much of the limit is used; the models that do work are in models.py
-CODEX = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
+CODEX = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")      # inside the ChatGPT app
+if not CODEX.exists():
+    CODEX = Path(shutil.which("codex") or CODEX)
 COMPANIES = ("claude", "codex")
 DAILY_USD = 15                 # Claude stops until tomorrow once a day costs this much
 SLOW, PAUSE = 60, 80           # % of each company's limit: nothing new above the first, nothing at all above the second (/limits)
@@ -76,6 +77,9 @@ def secret(name):
     p = subprocess.run(["security", "find-generic-password", "-a", os.environ["USER"], "-s", name, "-w"],
                        capture_output=True, text=True)
     return p.stdout.strip()
+
+
+OWNER_ID = int(secret("oss-pilot-owner") or 0)      # the only Telegram user the bot obeys; 0 is nobody
 
 
 def tg(method, **params):

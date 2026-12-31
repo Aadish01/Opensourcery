@@ -10,15 +10,18 @@ ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("PILOT_DATA") or ROOT / "data")
 LIVE, STATE = DATA / "live", DATA / "guard.json"
 FILES = ["core.py", "models.py", "mcpbox.py", "ideas.py", "tasks.py", "pilot.py", "selftest.py"]
-OWNER_ID = 1180301554
 LISTENER = "local.opensourcery.listen"
 SILENT = 600           # seconds without a sign of life before the listener counts as hung
 
 
+def secret(name):
+    return subprocess.run(["security", "find-generic-password", "-a", os.environ["USER"], "-s", name, "-w"],
+                          capture_output=True, text=True).stdout.strip()
+
+
 def alert(text):
-    token = subprocess.run(["security", "find-generic-password", "-a", os.environ["USER"], "-s", "oss-pilot-telegram", "-w"],
-                           capture_output=True, text=True).stdout.strip()
-    data = urllib.parse.urlencode({"chat_id": OWNER_ID, "text": text[:3500]}).encode()
+    token = secret("oss-pilot-telegram")
+    data = urllib.parse.urlencode({"chat_id": secret("oss-pilot-owner"), "text": text[:3500]}).encode()
     try:
         urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=20).close()
         return True

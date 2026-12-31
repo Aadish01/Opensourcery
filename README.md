@@ -1,7 +1,10 @@
 # Opensourcery
 
-Finds useful contributions for open-source projects, builds them, and looks after the PRs.
-Nothing public happens without a tap from you in Telegram.
+A semi-autonomous pipeline for open-source contributions, run from your phone. It finds useful changes for a project,
+writes and tests them with Claude (and optionally Codex), has a second model review them, opens the pull request under
+your name and looks after it. Nothing public happens without your tap in Telegram.
+
+**Runs on macOS only** (launchd, Keychain, Docker Desktop). Python standard library only, nothing to `pip install`.
 
 ```
 idea [tap] > ask on the issue [tap] > maintainer answers [tap] > code, tests, review
@@ -17,6 +20,54 @@ minutes old, your Mac is asleep or something broke. When an AI limit runs low, w
 the reset.
 
 Anything bigger than a small fix is asked about on the issue first.
+
+## What you need
+
+- A Mac that stays awake (on power, lid open)
+- `python3` at `/usr/bin/python3`, 3.9 or later: `xcode-select --install`
+- [Docker Desktop](https://www.docker.com/products/docker-desktop/), running, with plenty of free disk: a big project's
+  image can take 10 GB, and 20 GB is always kept free
+- [GitHub CLI](https://cli.github.com), signed in (`gh auth login`), and an SSH key on your GitHub account: branches
+  are pushed over SSH
+- [Claude Code](https://claude.com/claude-code) on a paid plan, signed in (tested with 2.1.352)
+- Optional: Codex, from the ChatGPT app or as `codex` on your PATH, signed in
+- A Telegram account
+
+## Setup
+
+1. In Telegram, create a bot with [@BotFather](https://t.me/BotFather). Store its token in the Keychain. The command asks
+   for it, so it stays out of your shell history. Never paste it in a chat.
+
+   ```
+   security add-generic-password -U -a "$USER" -s oss-pilot-telegram -w
+   ```
+
+2. Send your new bot any message. Then read your own Telegram user ID, the number after `"from":{"id":`, and store it.
+   The bot obeys only this ID.
+
+   ```
+   curl -s "https://api.telegram.org/bot$(security find-generic-password -s oss-pilot-telegram -w)/getUpdates"
+   security add-generic-password -U -a "$USER" -s oss-pilot-owner -w YOUR_ID
+   ```
+
+3. Clone the repo, test it and start it.
+
+   ```
+   git clone https://github.com/Aadish01/Opensourcery.git
+   cd Opensourcery
+   /usr/bin/python3 pilot.py test
+   /usr/bin/python3 pilot.py install
+   ```
+
+4. Send your bot the GitHub link of a project.
+
+## Before you use it
+
+- The pull requests carry your name, so they are your responsibility. Read the card before you tap.
+- It reads each project's AI rules and skips projects that ban AI contributions. It never adds co-author lines.
+- It runs other people's code, inside Docker containers without your passwords or folders.
+- It uses your own AI subscriptions and their limits.
+- It is young. Several paths, such as fixing a merge conflict, have only run against fakes.
 
 ## In Telegram
 
@@ -37,7 +88,7 @@ with the main branch is solved by merging and tested again, never by a force-pus
 Older commands still work: `/code N`, `/score`, `/log`, `/limits 60 80`, `/note owner/repo text`,
 `/discord owner/repo channel_id`.
 
-## On this Mac
+## Commands on the Mac
 
 ```
 /usr/bin/python3 pilot.py test        # self-test, no AI, takes seconds
@@ -46,9 +97,6 @@ Older commands still work: `/code N`, `/score`, `/log`, `/limits 60 80`, `/note 
 /usr/bin/python3 pilot.py uninstall   # stop running
 /usr/bin/python3 trials.py            # six small projects with a trap each, real AI (uses your limits)
 ```
-
-Needs Docker Desktop running, `gh` signed in, and `claude` signed in. Codex (inside the ChatGPT app, signed in) is
-used too when it is there.
 
 ## Who does what
 
@@ -62,9 +110,9 @@ used too when it is there.
 The first model whose company is under its limit gets the work. Before a company is used, and after every update of its
 tool, it has to show that it cannot read or write outside its folder. A task stops after two failed rounds with the
 Engineer and two with the Think model, or at 45 minutes or $4.
-Tokens live in the macOS Keychain: `oss-pilot-telegram`, and optionally `oss-pilot-discord`.
-Limits, models and your Telegram ID are at the top of `core.py`. Logs and state are in `data/`, with a copy of the
-database for each of the last 7 days in `data/backups/`.
+Secrets live in the macOS Keychain: `oss-pilot-telegram`, `oss-pilot-owner` and optionally `oss-pilot-discord`. Limits
+are at the top of `core.py`, the models in `models.py`. Logs and state are in `data/`, which git ignores, with a copy of
+the database for each of the last 7 days in `data/backups/`.
 
 ## Files
 
@@ -76,3 +124,9 @@ database for each of the last 7 days in `data/backups/`.
 - `pilot.py`: the listener, the worker, commands and buttons
 - `selftest.py`: full rehearsal against a fake GitHub
 - `guard.py`: runs every minute, only puts code live that passed the self-test, keeps the listener running and alerts you if it breaks
+
+[PLAN.md](PLAN.md) explains why it is built this way.
+
+## License
+
+[MIT](LICENSE)

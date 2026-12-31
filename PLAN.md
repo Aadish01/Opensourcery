@@ -64,8 +64,6 @@ again after every Codex or Claude Code update. A company that fails leaves the p
 
 Each step goes live and is useful by itself before the next one starts.
 
-**From you first:** a new Telegram token (the current one was pasted in a chat), and the old GitHub tokens deleted.
-
 ### 1. Fast
 
 - **One saved image per project,** made when you add the repo. Every try, restart and new idea starts from it.
