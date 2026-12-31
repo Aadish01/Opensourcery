@@ -108,7 +108,14 @@ def say(text, buttons=None, sound=None, urgent=False):
         extra = {} if loud else {"disable_notification": True}
         if rows and i == len(chunks) - 1:
             extra["reply_markup"] = {"inline_keyboard": rows}
-        sent = tg("sendMessage", chat_id=OWNER_ID, text=part, link_preview_options={"is_disabled": True}, **extra)
+        for wait in (3, 15, 0):
+            try:
+                sent = tg("sendMessage", chat_id=OWNER_ID, text=part, link_preview_options={"is_disabled": True}, **extra)
+                break
+            except RuntimeError as e:
+                if not wait or re.search(r"sendMessage: (?!429)\d", str(e)):      # Telegram said no: the same again won't help
+                    raise
+                time.sleep(wait)
     return (sent or {}).get("message_id")
 
 
@@ -142,6 +149,7 @@ def now(c, text):
 STATES = {"ask": "sawal likh raha hoon", "await_ask": "aapke tap ka intezaar", "waiting": "maintainer ke jawab ka intezaar",
           "queued": "line mein", "code": "ban raha hai", "await_pr": "PR card aapke tap ka intezaar mein", "live": "PR khula hai",
           "respond": "PR ke comments dekh raha hoon", "await_reply": "jawab aapke tap ka intezaar mein", "failed": "ruk gaya"}
+BUSY = ("code", "await_pr", "live", "respond", "await_reply")       # one of these per repo at a time
 STEPS = ("Taiyari (install)", "Code", "Tests", "Review", "PR card aapko")
 
 
@@ -165,13 +173,18 @@ def overview(c):
         head = "⏳ AI limit ka intezaar, " + time.strftime("%a %H:%M", time.localtime(paused)) + " tak"
     else:
         head = f"Chalu hai {time.strftime('%H:%M')}"
+    fresh = float(kv(c, "paused_new") or 0)
+    late = ("⏳ Naya kaam " + time.strftime("%a %H:%M", time.localtime(fresh)) + " tak ruka hai (AI limit). Khule PR par kaam jaari hai."
+            if fresh > time.time() >= paused and not stopped else "")
     taps = c.execute("SELECT (SELECT count(*) FROM actions WHERE status='pending') + (SELECT count(*) FROM ideas WHERE status='pending') n").fetchone()["n"]
-    out = [head, f"👉 Aapko: {taps} cheez tap karni hai (/kaam)" if taps else "👉 Aapko abhi kuch nahi karna", on_battery()]
+    out = [head, f"👉 Aapko: {taps} cheez tap karni hai (/kaam)" if taps else "👉 Aapko abhi kuch nahi karna", late, on_battery()]
     doing = f"{step[0].rsplit(' - ', 1)[0]} ({int((time.time() - step[1]) / 60)} min se)" if step else ""
     shown = False
-    for r in c.execute("SELECT t.state, t.data, t.repo, i.body FROM tasks t JOIN ideas i ON i.id=t.idea "
-                       "WHERE t.state NOT IN ('dropped','merged','closed') AND t.repo NOT IN "
-                       "(SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1') ORDER BY t.id").fetchall():
+    rows = c.execute("SELECT t.state, t.data, t.repo, i.body FROM tasks t JOIN ideas i ON i.id=t.idea "
+                     "WHERE t.state NOT IN ('dropped','merged','closed') AND t.repo NOT IN "
+                     "(SELECT substr(k,5) FROM kv WHERE k LIKE 'off:%' AND v='1') ORDER BY t.id").fetchall()
+    taken = {r["repo"] for r in rows if r["state"] in BUSY and not json.loads(r["data"]).get("stale")}
+    for r in rows:
         data = json.loads(r["data"])
         s = data.get("step")
         here = bool(step) and step[0].endswith(r["repo"])
@@ -186,7 +199,8 @@ def overview(c):
                 out.append(f"Abhi: {doing}")
                 shown = True
         else:
-            out.append(f"{STATES.get(r['state'], r['state'])} {data.get('pr_url', '')}".strip())
+            why = ": is repo ka pehle wala PR khatam hone par shuru hoga" if r["state"] == "queued" and r["repo"] in taken else ""
+            out.append(f"{STATES.get(r['state'], r['state'])}{why} {data.get('pr_url', '')}".strip())
     if doing and not shown:          # research, installing a new repo and so on
         out.append(f"\nAbhi: {step[0]} ({int((time.time() - step[1]) / 60)} min se)")
     return "\n".join(x for x in out if x)
@@ -194,9 +208,9 @@ def overview(c):
 
 def card(c):
     """One pinned message that edits itself, so progress never makes the phone buzz."""
-    text = "\n".join([overview(c), "", *[f"{co.title()} limit: " + (", ".join(f"{k} {v['pct']}%" for k, v in usage(c, co).items())
-                                                                   or "abhi padhi nahi") for co in COMPANIES]])
     try:
+        text = cut("\n".join([overview(c), "", *[f"{co.title()} limit: " + (", ".join(f"{k} {v['pct']}%" for k, v in usage(c, co).items())
+                                                                           or "abhi padhi nahi") for co in COMPANIES]]), 4000)
         mid = kv(c, "card")
         if mid:
             try:
@@ -207,7 +221,7 @@ def card(c):
         mid = tg("sendMessage", chat_id=OWNER_ID, text=text, disable_notification=True).get("message_id")
         kv(c, "card", mid or "")
         tg("pinChatMessage", chat_id=OWNER_ID, message_id=mid, disable_notification=True)
-    except RuntimeError:
+    except Exception:
         traceback.print_exc()    # a missed progress update must never stop the work
 
 
@@ -256,8 +270,19 @@ def gh(path, default=None):
     return json.loads(p.stdout)
 
 
+def gh_all(path):
+    """Every page of a list. GitHub gives at most 100 at a time, the oldest first, so new comments are on the last page."""
+    out = []
+    for page in range(1, 31):
+        got = gh(f"{path}?per_page=100&page={page}")
+        out += got
+        if len(got) < 100:
+            break
+    return out
+
+
 def gh_write(method, path, **fields):
-    """The only function that changes anything on GitHub. Called only from tasks.execute, after a tap."""
+    """The only function that changes anything on GitHub. Called only from tasks.execute, after a tap or /auto's checks."""
     p = subprocess.run(["gh", "api", "--method", method, path, "--input", "-"], input=json.dumps(fields),
                        capture_output=True, text=True, timeout=90)
     if p.returncode:
@@ -288,10 +313,10 @@ def sync(name):
 
 # ---------- your plan's limits ----------
 class Paused(Exception):
-    """Not a failure: the work keeps its place and continues at `until`."""
-    def __init__(self, why, until):
+    """Not a failure: the work keeps its place and continues at `until`. new_work: only new work waits, open PRs go on."""
+    def __init__(self, why, until, new_work=False):
         super().__init__(why)
-        self.until = until
+        self.until, self.new_work = until, new_work
 
 
 def limits(c):
@@ -373,7 +398,7 @@ def check_limits(c, new_work=False):
     """Raise Paused only when no company can take the work. Plain arithmetic, no model decides this."""
     why = [blocked(c, company, new_work) for company in COMPANIES]
     if all(why):
-        raise Paused(*min(why, key=lambda w: w[1]))
+        raise Paused(*min(why, key=lambda w: w[1]), new_work)
 
 
 def read_stream(c, text):

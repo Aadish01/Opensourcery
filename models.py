@@ -179,6 +179,7 @@ def ai(c, stage, repo, prompt, schema, cwd, edit=False, box=None, avoid=None, bu
     global LAST
     role, effort, cap, doing = STAGES[stage]
     model = pick(c, role, avoid, stage in NEW_WORK)
+    LAST = model
     core.now(c, f"{doing} - {repo}")
     answer, usd, why, limited = run(c, model, effort, UNTRUSTED + prompt, schema, cwd, edit, server(c, box),
                                     min(cap, budget) if budget else cap, timeout)
@@ -192,5 +193,4 @@ def ai(c, stage, repo, prompt, schema, cwd, edit=False, box=None, avoid=None, bu
             time.sleep(20)
             return ai(c, stage, repo, prompt, schema, cwd, edit, box, avoid, budget, timeout, retry=False)
         raise RuntimeError(f"{stage} step failed: {why}")
-    LAST = model
     return answer

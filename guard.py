@@ -39,8 +39,9 @@ def run(folder, what, limit):
         return 124, f"took longer than {limit} seconds"
 
 
-def listener():
-    """launchd restarts the listener if it dies. This starts it when it isn't there, and restarts it if it hangs."""
+def listener(awake):
+    """launchd restarts the listener if it dies. This starts it when it isn't there, and restarts it if it hangs.
+    awake: when the Mac last woke up. Silence before that was sleep, not a hang."""
     domain, log = f"gui/{os.getuid()}", DATA / "listen.log"
     if subprocess.run(["launchctl", "print", f"{domain}/{LISTENER}"], capture_output=True).returncode:
         plist = Path.home() / "Library/LaunchAgents" / f"{LISTENER}.plist"
@@ -51,7 +52,7 @@ def listener():
         p = subprocess.run(["launchctl", "bootstrap", domain, str(plist)], capture_output=True, text=True)
         return p.returncode, "couldn't start the listener: " + p.stderr
     beat = DATA / "listen.beat"
-    if time.time() - (beat.stat().st_mtime if beat.exists() else 0) < SILENT:
+    if time.time() - max(awake, beat.stat().st_mtime if beat.exists() else 0) < SILENT:
         return 0, ""
     subprocess.run(["launchctl", "kickstart", "-k", f"{domain}/{LISTENER}"], capture_output=True)
     return 1, "the listener stopped answering, restarted it.\n" + (log.read_text(errors="replace")[-600:] if log.exists() else "")
@@ -60,6 +61,9 @@ def listener():
 def main():
     DATA.mkdir(mode=0o700, exist_ok=True)
     s = json.loads(STATE.read_text()) if STATE.exists() else {}
+    if time.time() - s.get("ran", 0) > 300:          # this runs every minute, so the Mac was asleep or off
+        s["awake"] = time.time()
+    s["ran"] = time.time()
     code = hashlib.sha256(b"".join((ROOT / f).read_bytes() if (ROOT / f).exists() else b"missing" for f in FILES)).hexdigest()
     if code != s.get("tested"):
         bad, out = run(ROOT, "test", 180)
@@ -75,7 +79,7 @@ def main():
             shutil.rmtree(LIVE, ignore_errors=True)
             new.rename(LIVE)
     if LIVE.exists():
-        bad, out = listener()
+        bad, out = listener(s.get("awake", 0))
         if out.strip() and bad:
             print(time.strftime("%F %T"), out[-3000:])
         s["fails"] = s.get("fails", 0) + 1 if bad else 0

@@ -9,7 +9,6 @@ from core import *
 from models import ai
 import core, models
 
-BUSY = "('code','await_pr','live','respond','await_reply')"          # at most one of these per repo
 LABELS = {"pr": ("PR kholo", "Chhodo"), "comment": ("Post karo", "Chhodo"), "reply": ("Bhejo", "Ignore"),
           "discord": ("Bhej diya", "Skip"), "start": ("Code shuru karo", "Chhodo"), "lesson": ("Yaad rakho", "Nahi"),
           "order": ("Yeh order lo", "Rehne do"), "nudge": ("Reminder bhejo", "Rehne do")}
@@ -54,10 +53,14 @@ def offer(c, task, kind, text, /, auto=False, **payload):
     if auto:
         c.execute("UPDATE actions SET status='approved' WHERE id=?", (aid,))
     c.commit()
-    if auto:
-        say(f"🤖 Khud bhej raha hoon (band karne ko /auto off)\n{text}", sound=True)
-    else:
-        show_action(c, aid)
+    try:
+        if auto:
+            say(f"🤖 Khud bhej raha hoon (band karne ko /auto off)\n{text}", sound=True)
+        else:
+            show_action(c, aid)
+    except RuntimeError:             # no network: the work is done and saved, the listener shows the card later
+        traceback.print_exc()
+        kv(c, f"unshown:{aid}", "0" if auto else "1")
 
 
 def show_action(c, aid, note=""):
@@ -65,9 +68,13 @@ def show_action(c, aid, note=""):
     yes, no = LABELS[a["kind"]]
     tag = f"{aid}:{a['hash']}"
     first = [button(yes, "Y:" + tag), button(no, "N:" + tag)]
-    if a["kind"] == "pr" and needs_words(load(c, a["task"]), json.loads(a["body"])):
-        first[0] = button("Description likho", "E:" + tag)
-    second = [] if a["kind"] in ("start", "order") or first[0]["text"] == "Description likho" else [button("Badlo", "E:" + tag)]
+    second = [] if a["kind"] == "order" else [button("Jawab likho" if a["kind"] == "start" else "Badlo", "E:" + tag)]
+    t = load(c, a["task"]) if a["kind"] == "pr" else None
+    if t and t["policy"].get("human_description"):       # W: your words are the description. E: your words are for the code.
+        if needs_words(t, json.loads(a["body"])):
+            first[0] = button("Description likho", "W:" + tag)
+        else:
+            second.append(button("Description badlo", "W:" + tag))
     if a["kind"] in ("pr", "reply") and kv(c, f"samjhao:{a['task']}"):
         second.append(button("Samjhao", f"t:why:{a['task']}"))
     say(note + a["text"], [first, second] if second else first)
@@ -78,6 +85,9 @@ def rejected(c, a):
     if a["kind"] in ("lesson", "order", "nudge"):
         return
     t = load(c, a["task"])
+    if a["kind"] == "comment" and t.get("answers"):      # only this reply was refused, the conversation goes on
+        save(c, t, "waiting")
+        return offer_start(c, t)
     if a["kind"] in ("pr", "comment", "start"):
         event(c, t["repo"], "owner_dropped", f"task {t['id']}", f"{a['kind']}: {t['idea']['title']}")
         save(c, t, "dropped")
@@ -101,7 +111,7 @@ def edited(c, a, feedback):
     p = json.loads(a["body"])
     if a["kind"] == "nudge":        # your words are the reminder
         return offer(c, t["id"], "nudge", f"REMINDER - {t['pr_url']}\n\n{feedback}", text=feedback)
-    if a["kind"] == "pr" and needs_words(t, p):
+    if a["kind"] == "pr" and (needs_words(t, p) or kv(c, f"words:{a['id']}")):
         text = a["text"].split("\n\n")[0]
         return offer(c, t["id"], "pr", f"{text}\n\nAapki description:\n{feedback}", **{**p, "body": feedback, "own_words": True})
     event(c, t["repo"], "owner_edit", f"task {t['id']}", f"{a['kind']}: {feedback}")
@@ -109,7 +119,7 @@ def edited(c, a, feedback):
     if a["kind"] == "discord":
         t["want_discord"] = True
         return save(c, t)
-    save(c, t, {"pr": "code", "comment": "ask", "reply": "respond"}[a["kind"]])
+    save(c, t, {"pr": "code", "comment": "ask", "reply": "respond", "start": "ask"}[a["kind"]])
 
 
 # ---------- working copy ----------
@@ -147,6 +157,11 @@ def checkout(c, t):
 def cleanup(t):
     close_box(t)
     shutil.rmtree(paths(t)[0].parent, ignore_errors=True)
+
+
+def login(x):
+    """Who wrote it. GitHub gives no user at all for a deleted account."""
+    return (x.get("user") or {}).get("login") or "ghost"
 
 
 def identity():
@@ -187,8 +202,15 @@ BOXES = {}           # what each running container holds: files, and the package
 
 
 def close_box(t):
-    docker("rm", "-f", box(t), check=False)
+    docker("rm", "-f", box(t), check=False, timeout=60)       # the listener calls this too, so a hung Docker may not hold it up
     BOXES.pop(box(t), None)
+
+
+def close_all():
+    """After a stop nothing may go on in Docker by itself."""
+    code, ids = docker("ps", "-q", "--filter", "name=^oss-pilot-", check=False, timeout=30)
+    if code == 0 and ids.split():
+        docker("rm", "-f", *ids.split(), check=False, timeout=60)
 
 
 def listing(t):
@@ -246,7 +268,7 @@ def note_image(repo, m):
 
 def forget_image(repo):
     name, meta = image_of(repo)
-    docker("image", "rm", "-f", name, check=False)
+    docker("image", "rm", "-f", name, check=False, timeout=120)
     meta.unlink(missing_ok=True)
 
 
@@ -502,6 +524,21 @@ def prepare_repo(c, name):
         cleanup(t)
 
 
+def refresh(c, name):
+    """Bring the saved image up to the project's newest version while nothing waits, so the next change starts at once. No AI."""
+    recipe = json.loads(c.execute("SELECT recipe FROM repos WHERE name=?", (name,)).fetchone()["recipe"] or "null")
+    t = {"id": "new-" + digest(name), "repo": name, "idea": {"files": []}}
+    if not recipe:
+        return
+    try:
+        now(c, f"Roz ka kaam: project ki nayi copy taiyar - {name}")
+        checkout(c, t)
+        if ready(t, recipe)[0]:
+            baseline(t, recipe)
+    finally:
+        cleanup(t)
+
+
 # ---------- writing and reviewing ----------
 DONE = obj(summary=S)
 BLOCKER = obj(kind={"enum": ["wrong", "unneeded", "rule"]}, line=S, command=S, why=S)
@@ -598,9 +635,10 @@ def verify(t, recipe):
 
 def unproven(t, recipe):
     """A bug fix needs a test that fails without the fix."""
-    if t["idea"]["kind"] != "bug":
+    files = changed(t)
+    if t["idea"]["kind"] != "bug" or files and all(DEPS.search(f) for _, f in files):       # a new version of a package has no test of ours
         return []
-    tests = [f for how, f in changed(t) if how != "D" and TESTFILE.search(f)]
+    tests = [f for how, f in files if how != "D" and TESTFILE.search(f)]
     if not tests:
         if "#[test]" in diff(t):
             return ["Tests source files ke andar hain, isliye check nahi kar paya ki fix ke bina fail hote hain."]
@@ -689,7 +727,7 @@ def discussion(t):
         i = gh(f"repos/{t['repo']}/issues/{n}", default={})
         said = gh(f"repos/{t['repo']}/issues/{n}/comments?per_page=30", default=[])
         out.append({"title": i.get("title"), "body": cut(i.get("body"), 4000), "comments": [
-            {"who": x["user"]["login"], "role": x["author_association"], "text": cut(x["body"], 1000)} for x in said]} if i else {})
+            {"who": login(x), "role": x["author_association"], "text": cut(x["body"], 1000)} for x in said]} if i else {})
     return json.dumps([x for x in out if x])
 
 
@@ -706,7 +744,7 @@ def taken(t):
         if who and not mine(t, me):
             return f"issue #{n} is assigned to {', '.join(who)}"
         if others is None:
-            others = [p for p in gh(f"repos/{t['repo']}/pulls?state=open&per_page=100") if p["user"]["login"] != me]
+            others = [p for p in gh(f"repos/{t['repo']}/pulls?state=open&per_page=100") if login(p) != me]
         for p in others:
             if re.search(rf"(?i)\b(fix(es|ed)?|close[sd]?|resolve[sd]?)\b[^\n]{{0,80}}(#|/issues/){n}\b", f"{p['title']}\n{p['body'] or ''}"):
                 return f"{p['html_url']} already fixes issue #{n}"
@@ -721,7 +759,8 @@ def engineer_prompt(c, t, recipe, talk, s):
     return f"""
 Make this change in the project in your working directory. Follow the style of the code around it. Change only what the
 idea needs, fix the cause and not the symptom, and add or update tests. For a bug, the new test must fail without your
-fix. Follow the contribution guide. Don't commit.
+fix. If only package versions change, add no test: never test the package itself. Remove a file with delete_file, don't empty
+it. Follow the contribution guide. Don't commit.
 You can run commands with the run tool: a container with your current files, installed, without network. Run the tests
 near your change and fix until they pass. Never delete, skip or loosen a test to make it pass. If packages change, edit
 only the package files: the lockfile is rebuilt for you. The files may already hold part of the work.
@@ -769,7 +808,8 @@ def spent(c):
 def progress(c, t, n, text, s=None):
     left = ""
     if s:
-        left = f" · lagbhag {max(1, round((float(kv(c, 'typical_secs') or 600) - s['secs']) / 60))} min baaki"
+        mins = round((float(kv(c, 'typical_secs') or 600) - s['secs']) / 60)
+        left = f" · lagbhag {mins} min baaki" if mins > 0 else " · aam se zyada time lag raha hai"
     task_card(c, t["id"], t["idea"]["title"], f"{n}/5 {text}{left}")
     now(c, f"{text} - {t['repo']}")
 
@@ -817,14 +857,14 @@ def code(c, t):
         try:
             if s["phase"] == "build":
                 progress(c, t, 2, "Code likh raha hoon" if s["level"] == 1 else "Bada model kaam sambhal raha hai", s)
-                failed = ""
+                failed, models.LAST = "", ""
                 try:
                     s["said"] = session(c, t, recipe, "code" if s["level"] == 1 else "rescue", engineer_prompt(c, t, recipe, talk, s), DONE,
                                         budget=max(0.3, MOST_USD - s["usd"]), timeout=max(300, int(MINUTES * 60 - s["secs"])))["summary"]
-                    if s["writers"][-1:] != [models.LAST]:
-                        s["writers"].append(models.LAST)
                 except RuntimeError as e:
                     failed = str(e)         # it ran out of time or money: what it wrote may still be good
+                if models.LAST and s["writers"][-1:] != [models.LAST]:
+                    s["writers"].append(models.LAST)
                 if failed and not diff(t).strip():
                     again(c, t, s, failed)
                 else:
@@ -896,6 +936,17 @@ def prepare_again(c, t):
 # ---------- talking to people ----------
 def ask(c, t):
     issue = next((m for u in t["idea"]["evidence"] for m in [re.match(rf"https://github\.com/{re.escape(t['repo'])}/issues/(\d+)", u)] if m), None)
+    if t.get("answers"):
+        r = ai(c, "draft", t["repo"], f"""
+Write, in English, the author's next comment on a GitHub issue, in reply to the last message. Say what the author wants to say and
+nothing more: plain, polite, short, first person, no promises the author didn't make. title is empty.
+WHAT THE AUTHOR WANTS TO SAY: {t.get('feedback', '')}
+IDEA: {json.dumps(t['idea'])}
+CONVERSATION: {json.dumps(t['answers'])}""", obj(title=S, text=S), sync(t["repo"]))
+        t.pop("feedback", None)
+        save(c, t, "await_ask")
+        return offer(c, t["id"], "comment", f"JAWAB - {t['repo']}\nissue #{t['issue']} par comment\n\n{r['text']}",
+                     number=t["issue"], title="", text=r["text"])
     r = ai(c, "draft", t["repo"], f"""
 Write, in English, a short {'comment for the existing issue' if issue else 'new GitHub issue'} asking whether the maintainers would
 welcome this change, and offering to do it. Plain, polite, 3-6 sentences, no flattery, no hard promises. title is empty
@@ -941,6 +992,26 @@ def merge_main(t):
                        "sides meant, in: " + ", ".join(files))
 
 
+def pull(t):
+    """Get what somebody else pushed to our branch on GitHub: a maintainer, or you with "Update branch"."""
+    tgit(t, "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "fetch", "--quiet",
+         f"https://github.com/{t['fork']}.git", t["branch"])
+
+
+def go_to(c, t, sha):
+    """Our files exactly as they are in the PR, with refs/pilot/base at the newest commit of main that the PR contains."""
+    if not paths(t)[1].exists():
+        checkout(c, t)
+    try:
+        tgit(t, "cat-file", "-e", sha + "^{commit}")
+    except subprocess.CalledProcessError:
+        pull(t)
+    tgit(t, "reset", "--quiet", "--hard", sha)
+    tgit(t, "clean", "-fdq")
+    tgit(t, "fetch", "--quiet", str(sync(t["repo"])), "HEAD")
+    tgit(t, "update-ref", "refs/pilot/base", tgit(t, "merge-base", "FETCH_HEAD", sha).strip())
+
+
 def respond(c, t):
     inbox = t.get("inbox", [])
     if not t.get("feedback"):
@@ -958,8 +1029,7 @@ MESSAGES: {json.dumps([m for m in inbox if m['type'] != 'conflict'])}""", SORTED
         if not inbox:
             return save(c, t, "live")
     checkpoint = t["pushed"]
-    tgit(t, "reset", "--quiet", "--hard", checkpoint)
-    tgit(t, "clean", "-fdq")
+    go_to(c, t, checkpoint)
     merging = any(m["type"] == "conflict" for m in inbox)
     conflicted, todo = merge_main(t) if merging else ([], "")
     prompt = f"""
@@ -1024,7 +1094,11 @@ MESSAGES: {json.dumps(inbox)}"""
         lines.append(f"Dhyan do: {r['note_to_owner']}")
     auto = kv(c, "auto") == "1"
     if auto:
-        why = hold(c, t, inbox, replies, checkpoint, sha, r["note_to_owner"])
+        try:
+            why = hold(c, t, inbox, replies, checkpoint, sha, r["note_to_owner"])
+        except Exception as e:          # the reply is finished and paid for: unchecked, it waits for you
+            traceback.print_exc()
+            why = f"check poora nahi ho paya ({cut(str(e), 80)})"
         if why:
             auto = False
             lines.append(f"Khud nahi bheja: {why}")
@@ -1046,6 +1120,9 @@ def hold(c, t, inbox, replies, checkpoint, sha, note):
         return "AI chahta hai ki aap dekhein"
     if t.get("auto_sent", 0) >= AUTO_ROUNDS:
         return f"is PR par {AUTO_ROUNDS} baar khud bhej chuka hoon"
+    me, last = identity()[0], max([int(m["id"].split("-")[1]) for m in inbox if m["type"] == "talk"] or [0])
+    if last and not mine(t, me) and any(login(x) == me and x["id"] > last for x in gh_all(f"repos/{t['repo']}/issues/{t['pr']}/comments")):
+        return "aap khud jawab de chuke ho"
     d = ""
     if sha != checkpoint:
         files = lambda a, b: set(tgit(t, "diff", "--name-only", "--no-renames", a, b).split("\n")) - {""}
@@ -1053,15 +1130,16 @@ def hold(c, t, inbox, replies, checkpoint, sha, note):
             return "PR ke bahar ki files badli hain"
         if weakened(t, "refs/pilot/base"):
             return "project ke tests kamzor hue hain"
-        d = tgit(t, "diff", "--no-ext-diff", "--no-textconv", checkpoint, sha)
+        d = tgit(t, "log", "-1", "--format=%B", sha) + tgit(t, "diff", "--no-ext-diff", "--no-textconv", checkpoint, sha)
         if len(d) > 30000:
             return "badlav bada hai"
-    judge = ai(c, "review", t["repo"], f"""
+    prompt = f"""
 A pull request got messages. Another model changed the code and wrote the replies below. If you say ok, both are published
 under the author's name before the author sees them. ok only if every change is what a message reasonably asks for and
 nothing more, every reply is true and matches the diff, the replies are short and polite, and there is nothing the author
 should decide. If in doubt, not ok. why: one short Hinglish sentence.
-DATA: {json.dumps({"messages": inbox, "replies": replies, "diff": d})}""", obj(ok=B, why=S), paths(t)[1], avoid=models.LAST)
+DATA: {json.dumps({"messages": inbox, "replies": replies, "diff": d})}"""
+    judge = ai(c, "review", t["repo"], prompt, obj(ok=B, why=S), paths(t)[1], avoid=models.LAST)
     return "" if judge["ok"] is True else f"doosre model ko shak hai: {judge['why']}"
 
 
@@ -1103,8 +1181,12 @@ def execute(c, a):
     elif kind == "comment":
         if p["number"]:
             r = once(c, f"done:{a['id']}", lambda: gh_write("POST", f"{repo}/issues/{p['number']}/comments", body=p["text"]))
-            t["issue"], t["seen"] = p["number"], [r["id"]]
-            t["seen"] += [x["id"] for x in gh(f"{repo}/issues/{p['number']}/comments?per_page=100") if x["id"] < r["id"]]
+            if t.get("answers"):         # a conversation: what came in since the last look must still reach you
+                t["seen"].append(r["id"])
+                t["answers"].append(f"Me, the author: {p['text']}")
+            else:
+                t["issue"], t["seen"] = p["number"], [r["id"]]
+                t["seen"] += [x["id"] for x in gh_all(f"{repo}/issues/{p['number']}/comments") if x["id"] < r["id"]]
         else:
             r = once(c, f"done:{a['id']}", lambda: gh_write("POST", f"{repo}/issues", title=p["title"], body=p["text"]))
             t["issue"], t["seen"] = r["number"], []
@@ -1133,6 +1215,10 @@ def execute(c, a):
         event(c, t["repo"], "pr_opened", t["pr_url"], p["title"])
         say(f"PR khul gaya: {t['pr_url']}")
     elif kind == "reply":
+        if gh(f"{repo}/pulls/{t['pr']}")["state"] == "closed":
+            t["inbox"] = []
+            save(c, t, "live")           # the next look at GitHub closes the task
+            return say(f"PR pehle hi band ya merge ho chuka hai, isliye jawab nahi bheja: {t['pr_url']}")
         if p["sha"] != t["pushed"]:
             push(t, t["fork"], p["sha"], t["branch"])
             t["pushed"] = p["sha"]
@@ -1161,19 +1247,21 @@ def mine(t, me):
 def new_comments(t, me):
     repo, out = f"repos/{t['repo']}", []
     number = t.get("pr") or t["issue"]
-    sources = [("talk", f"{repo}/issues/{number}/comments?per_page=100")]
+    sources = [("talk", f"{repo}/issues/{number}/comments")]
     if t.get("pr"):
-        sources += [("line", f"{repo}/pulls/{number}/comments?per_page=100"), ("review", f"{repo}/pulls/{number}/reviews?per_page=100")]
+        sources += [("line", f"{repo}/pulls/{number}/comments"), ("review", f"{repo}/pulls/{number}/reviews")]
     for kind, path in sources:
-        for x in gh(path):          # ponytail: first 100 of each kind, add paging if a PR ever gets that busy
+        for x in gh_all(path):
             key = x["id"] if kind == "talk" else f"{kind}-{x['id']}"
             if key in t["seen"]:
                 continue
             t["seen"].append(key)
             user = x["user"] or {"login": "ghost", "type": "User"}
-            # On your own repo your comments count as review. What the pipeline posted is already in `seen`.
-            if (user["login"] != me or mine(t, me)) and user["type"] != "Bot" and (x["body"] or "").strip():
-                out.append({"id": f"{kind}-{x['id']}", "type": kind, "who": f"{user['login']} ({x['author_association'].lower()})",
+            bot = user["type"] == "Bot"
+            # On your own repo your comments count as review. What the pipeline posted is already in `seen`. Bots only count when
+            # they point at a line of code, as review bots do. "bot" is never in TRUSTED, so those answers always wait for you.
+            if (user["login"] != me or mine(t, me)) and (not bot or kind == "line") and (x["body"] or "").strip():
+                out.append({"id": f"{kind}-{x['id']}", "type": kind, "who": f"{user['login']} ({'bot' if bot else x['author_association'].lower()})",
                             "text": cut(x["body"], 4000), "where": f"{x.get('path', '')}:{x.get('line') or ''}" if kind == "line" else ""})
     return out
 
@@ -1198,44 +1286,71 @@ def ci_failures(t):
     return out
 
 
+def offer_start(c, t):
+    offer(c, t["id"], "start", f"JAWAB AAYA - https://github.com/{t['repo']}/issues/{t['issue']}\n\n" + "\n\n".join(t["answers"][-5:]))
+
+
 def watch(c):
-    me = identity()[0]
+    """Look at every open PR and question. One that can't be read doesn't stop the others."""
+    me, bad = identity()[0], []
     for row in c.execute("SELECT id FROM tasks WHERE state IN ('waiting','live','await_reply')").fetchall():
-        t = load(c, row["id"])
-        if t["state"] == "waiting":
-            new = new_comments(t, me)
-            save(c, t)
-            if new:
-                t.setdefault("answers", []).extend(f"{m['who']}: {m['text']}" for m in new)
-                save(c, t)
-                offer(c, t["id"], "start", f"JAWAB AAYA - https://github.com/{t['repo']}/issues/{t['issue']}\n\n" + "\n\n".join(t["answers"][-5:]))
-            continue
-        pr = gh(f"repos/{t['repo']}/pulls/{t['pr']}")
+        try:
+            look(c, load(c, row["id"]), me)
+        except Exception as e:
+            traceback.print_exc()
+            c.rollback()
+            bad.append(f"task {row['id']}: {e}")
+    if bad:
+        raise RuntimeError("; ".join(bad))
+
+
+def behind(t, head):
+    """Right after a push GitHub may still show the commit before it."""
+    try:
+        tgit(t, "merge-base", "--is-ancestor", head, t["pushed"])
+        return True
+    except (subprocess.CalledProcessError, OSError):
+        return False
+
+
+def look(c, t, me):
+    if t["state"] == "waiting":
         new = new_comments(t, me)
-        for m in new:
-            event(c, t["repo"], "comment", t["pr_url"], f"{m['who']}: {m['text']}")
-        if pr["state"] == "closed":
-            end = "merged" if pr["merged"] else "closed"
-            c.execute("UPDATE actions SET status='replaced' WHERE task=? AND status='pending'", (t["id"],))
-            event(c, t["repo"], end, t["pr_url"], pr["title"])
-            save(c, t, end)
-            cleanup(t)
-            last = [r["state"] for r in c.execute("SELECT t.state FROM events e JOIN tasks t ON json_extract(t.data,'$.pr_url')=e.ref "
-                                                  "WHERE e.kind IN ('merged','closed') ORDER BY e.id DESC LIMIT 2")]
-            if last == ["closed", "closed"]:
-                kv(c, "stopped", "1")
-                say("Lagataar do PR bina merge ke band hue, isliye maine sab rok diya. Comments dekho, phir /chalu bhejo.", sound=True)
-            say(("🎉 MERGE ho gaya: " if end == "merged" else "PR band hua: ") + t['pr_url'] + "".join(f"\n{m['who']}: {cut(m['text'], 500)}" for m in new))
-            continue
-        conflict = silence(c, t, pr, new)
-        ci = ci_failures(t)
-        if ci:
-            say(f"CI fail hua {t['pr_url']}: " + ", ".join(m["text"].split("\n")[0] for m in ci) + "\nDekh raha hoon.")
-        t.setdefault("inbox", []).extend(new + ci + conflict)
-        if new or ci or conflict:
-            c.execute("UPDATE actions SET status='replaced' WHERE task=? AND kind='reply' AND status='pending'", (t["id"],))
-            t["state"] = "respond"
         save(c, t)
+        if new:
+            t.setdefault("answers", []).extend(f"{m['who']}: {m['text']}" for m in new)
+            save(c, t)
+            offer_start(c, t)
+        return
+    pr = gh(f"repos/{t['repo']}/pulls/{t['pr']}")
+    new = new_comments(t, me)
+    for m in new:
+        event(c, t["repo"], "comment", t["pr_url"], f"{m['who']}: {m['text']}")
+    if pr["state"] == "closed":
+        end = "merged" if pr["merged"] else "closed"
+        c.execute("UPDATE actions SET status='replaced' WHERE task=? AND status='pending'", (t["id"],))
+        event(c, t["repo"], end, t["pr_url"], pr["title"])
+        save(c, t, end)
+        cleanup(t)
+        last = [r["state"] for r in c.execute("SELECT t.state FROM events e JOIN tasks t ON json_extract(t.data,'$.pr_url')=e.ref "
+                                              "WHERE e.kind IN ('merged','closed') ORDER BY e.id DESC LIMIT 2")]
+        if last == ["closed", "closed"]:
+            kv(c, "stopped", "1")
+            say("Lagataar do PR bina merge ke band hue, isliye maine sab rok diya. Comments dekho, phir /chalu bhejo.", sound=True)
+        return say(("🎉 MERGE ho gaya: " if end == "merged" else "PR band hua: ") + t['pr_url'] + "".join(f"\n{m['who']}: {cut(m['text'], 500)}" for m in new))
+    head = (pr.get("head") or {}).get("sha")
+    moved = bool(head) and head != t["pushed"] and not behind(t, head)
+    if moved:                    # somebody pushed to our branch on GitHub, so everything continues from there
+        t["pushed"] = head
+    conflict = silence(c, t, pr, new)
+    ci = ci_failures(t)
+    if ci:
+        say(f"CI fail hua {t['pr_url']}: " + ", ".join(m["text"].split("\n")[0] for m in ci) + "\nDekh raha hoon.")
+    t.setdefault("inbox", []).extend(new + ci + conflict)
+    if new or ci or conflict or (moved and t["state"] == "await_reply"):
+        c.execute("UPDATE actions SET status='replaced' WHERE task=? AND kind='reply' AND status='pending'", (t["id"],))
+        t["state"] = "respond"
+    save(c, t)
 
 
 def silence(c, t, pr, new):
@@ -1330,8 +1445,11 @@ def busy(c, repo):
     return any(not json.loads(r["data"]).get("stale") for r in c.execute(f"SELECT data FROM tasks WHERE repo=? AND state IN {BUSY}", (repo,)))
 
 
-def advance(c, stopped):
-    """Move every task forward one step. Maintainers' comments come first."""
+BACK = {"await_ask": "ask", "await_pr": "code", "await_reply": "respond"}       # where a step that failed at its very end starts again
+
+
+def advance(c, stopped, fresh=True):
+    """Move every task forward one step. Maintainers' comments come first. fresh: whether new work may start."""
     for row in c.execute("SELECT id FROM tasks WHERE state IN ('ask','queued','code','live','respond') ORDER BY state!='respond', id").fetchall():
         if stopped():
             return
@@ -1339,7 +1457,10 @@ def advance(c, stopped):
         try:
             if t["state"] == "ask" and mine(t, identity()[0]):
                 save(c, t, "queued")        # no need to ask yourself for permission
+            t.pop("failed_in", None)        # an old failure must not offer "Dobara try" on something that works now
             if t["state"] == "queued":
+                if not fresh:
+                    continue
                 check_limits(c, new_work=True)
                 if busy(c, t["repo"]):
                     continue
@@ -1356,7 +1477,7 @@ def advance(c, stopped):
             traceback.print_exc()
             close_box(t)
             t = load(c, row["id"])
-            t["failed_in"], t["want_discord"] = t["state"], False
+            t["failed_in"], t["want_discord"] = BACK.get(t["state"], t["state"]), False
             save(c, t, "live" if t.get("pr") else "failed")   # an open PR stays watched
             detail = (e.stderr or "") if isinstance(e, subprocess.CalledProcessError) else str(e)
             detail = detail or type(e).__name__
