@@ -744,7 +744,7 @@ def taken(t):
         if who and not mine(t, me):
             return f"issue #{n} is assigned to {', '.join(who)}"
         if others is None:
-            others = [p for p in gh(f"repos/{t['repo']}/pulls?state=open&per_page=100") if login(p) != me]
+            others = [p for p in gh_all(f"repos/{t['repo']}/pulls?state=open") if login(p) != me]
         for p in others:
             if re.search(rf"(?i)\b(fix(es|ed)?|close[sd]?|resolve[sd]?)\b[^\n]{{0,80}}(#|/issues/){n}\b", f"{p['title']}\n{p['body'] or ''}"):
                 return f"{p['html_url']} already fixes issue #{n}"
