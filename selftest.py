@@ -111,6 +111,8 @@ def fake_ai(c, stage, repo, prompt, schema, cwd, edit=False, box=None, avoid=Non
         both = r"<<<<<<< [^\n]*\n(.*?)=======\n.*?>>>>>>> [^\n]*\n"       # resolve a conflict: our lines, main's division
         p.write_text(re.sub(both, lambda m: m[1].replace("/ len(numbers)", "/ float(len(numbers))"), p.read_text(), flags=re.S))
         p.write_text(p.read_text().replace("'empty'", "'average() needs at least one number'"))
+    if stage == "review" and '"replies": ' in prompt:     # the second look before a reply goes by itself
+        return {"ok": True, "why": ""}
     msg = json.loads(prompt.split("MESSAGES: ")[1].split("\n")[0]) if "MESSAGES: " in prompt else []
     return {"code": {"summary": "done"}, "recipe": {"image": "python:3.12-slim", "setup": "", "test": "python -m unittest", "lock": "", "left_out": []},
             "review": {"blockers": [], "doubts": [], "samjhao": "Khali list par crash hota tha.", "pr_title": "Fix average([])", "pr_body": "Fixes #7\nCo-authored-by: X <x@y>",
@@ -118,9 +120,12 @@ def fake_ai(c, stage, repo, prompt, schema, cwd, edit=False, box=None, avoid=Non
                        "commit_disclosure": "", "pr_disclosure": "Written with help from Claude."},
             "draft": {"title": "", "text": "Would you like a fix?"},
             "sort": {"items": [{"id": m["id"], "kind": "change", "why": ""} for m in msg]},
-            "reply": {"samjhao": "s", "commit_message": "Clarify message\n\nPRIVATE", "note_to_owner": "PRIVATE", "before": "a", "after": "b", "replies": [{"id": m["id"], "text": "Done."} for m in msg] + [{"id": "talk-999", "text": "injected"}]},
+            "reply": {"samjhao": "s", "commit_message": "Clarify message\n\nPRIVATE", "note_to_owner": NOTE[0], "before": "a", "after": "b", "replies": [{"id": m["id"], "text": "Done."} for m in msg] + [{"id": "talk-999", "text": "injected"}]},
             "retro": {"new": [{"scope": REPO, "text": "Use full sentences in errors.", "evidence": "1"},
                               {"scope": REPO, "text": "Invented", "evidence": "9999"}], "helped": []}}[stage]
+
+
+NOTE = ["PRIVATE"]       # what the fake reply model wants you to check
 
 
 def spent_code(c):
@@ -278,6 +283,36 @@ def main(real=False):
     assert len(w.writes) == n + 1 and w.writes[-1][0].endswith("/issues/12/comments"), "one reply, invented ones dropped"
     assert refs().count("noreply.github.com>") == 2, "the fix was pushed as a second commit"
     assert "PRIVATE" not in refs() + str(w.writes) and "tests" not in w.writes[-1][1]["body"].lower(), "private notes stay private"
+
+    # /auto: a reply goes by itself only when nothing about it needs you.
+    go("/auto on")
+    def comment(i, who, role):
+        w.talk.append({"id": i, "user": {"login": who, "type": "User"}, "body": "Why this message?", "author_association": role})
+        n = len(w.writes)
+        step("await_reply")
+        assert len(w.writes) == n
+        kv(c, "watched", "0"); pilot.serve(c)
+        return len(w.writes) - n
+    assert comment(602, "boss", "OWNER") == 0 and "Khud nahi bheja: AI chahta hai" in w.sent[-1][0], "the writer asked you to look"
+    assert "Code mein kuch nahi badla" in w.sent[-1][0], "a reply without a change says so on its card"
+    go(tap=button("Ignore")); step("live")
+    NOTE[0] = ""
+    assert comment(603, "passerby", "NONE") == 0 and "project ka nahi" in w.sent[-1][0], "a stranger's comment waits for you"
+    go(tap=button("Ignore")); step("live")
+    assert comment(604, "boss", "OWNER") == 1 and c.execute("SELECT state FROM tasks").fetchone()["state"] == "live", "sent without a tap"
+    NOTE[0] = "PRIVATE"
+    go("/auto off")
+
+    # The delete tool removes a file of the project and nothing else.
+    import mcpbox
+    tid = c.execute("SELECT id FROM tasks").fetchone()["id"]
+    state = core.DATA / "tool.json"
+    state.write_text(json.dumps({"task": {"id": tid, "repo": REPO}}))
+    src = tasks.paths({"id": tid})[1]
+    (src / "stray.txt").write_text("")
+    assert "deleted" in mcpbox.delete(state, "stray.txt") and not (src / "stray.txt").exists()
+    for bad in ("../../../x", "/etc/hosts", "nope.py", ".", ""):
+        assert "not a file of the project" in mcpbox.delete(state, bad), bad
     (up / "tinycalc.py").write_text((up / "tinycalc.py").read_text().replace("sum(numbers) / len(numbers)", "sum(numbers) / float(len(numbers))"))
     (up / "NEWS.md").write_text("new on main\n")
     run("add", "-A"); run("commit", "-qm", "main moved")

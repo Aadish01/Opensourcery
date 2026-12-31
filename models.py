@@ -42,7 +42,7 @@ def run_claude(c, model, effort, prompt, schema, cwd, edit, server, budget, time
     args = ["--tools", "Read,Glob,Grep" + (",Edit,Write" if edit else ""), "--permission-mode", "acceptEdits" if edit else "dontAsk",
             "--model", model, "--effort", effort, "--max-budget-usd", f"{budget:.2f}", "--json-schema", json.dumps(schema)]
     if server:
-        args += ["--mcp-config", json.dumps({"mcpServers": {"box": server}}), "--allowedTools", "mcp__box__run"]
+        args += ["--mcp-config", json.dumps({"mcpServers": {"box": server}}), "--allowedTools", "mcp__box__run,mcp__box__delete_file"]
     p = core.ask_claude(args, prompt, cwd, timeout)
     out, limited = core.read_stream(c, p.stdout)
     answer = None if out.get("is_error") else out.get("structured_output")

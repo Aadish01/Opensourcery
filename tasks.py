@@ -14,6 +14,7 @@ LABELS = {"pr": ("PR kholo", "Chhodo"), "comment": ("Post karo", "Chhodo"), "rep
           "discord": ("Bhej diya", "Skip"), "start": ("Code shuru karo", "Chhodo"), "lesson": ("Yaad rakho", "Nahi"),
           "order": ("Yeh order lo", "Rehne do"), "nudge": ("Reminder bhejo", "Rehne do")}
 QUIET_DAYS, FREE_DAYS = 14, 30      # no answer on a PR: offer a reminder, then free the repo for the next idea
+TRUSTED, AUTO_ROUNDS = ("owner", "member", "collaborator", "contributor"), 3     # whose comment /auto may answer, and how often per PR
 NO_COAUTHOR = re.compile(r"^.*co-authored-by:.*$\n?", re.I | re.M)
 
 
@@ -43,14 +44,20 @@ def create(c, idea_row):
     c.commit()
 
 
-def offer(c, task, kind, text, /, **payload):
-    """Show the owner something and wait for a tap. The button carries a hash of exactly this content."""
+def offer(c, task, kind, text, /, auto=False, **payload):
+    """Show the owner something and wait for a tap. The button carries a hash of exactly this content.
+    auto: only for a reply that passed hold(). It is published without the tap, and you are told what went out."""
     body = json.dumps(payload, sort_keys=True)
     c.execute("UPDATE actions SET status='replaced' WHERE task=? AND kind=? AND status='pending'"
               + (" AND 0" if kind == "lesson" else ""), (task, kind))
     aid = c.execute("INSERT INTO actions(task,kind,body,hash,text) VALUES(?,?,?,?,?)", (task, kind, body, digest(body), text)).lastrowid
+    if auto:
+        c.execute("UPDATE actions SET status='approved' WHERE id=?", (aid,))
     c.commit()
-    show_action(c, aid)
+    if auto:
+        say(f"🤖 Khud bhej raha hoon (band karne ko /auto off)\n{text}", sound=True)
+    else:
+        show_action(c, aid)
 
 
 def show_action(c, aid, note=""):
@@ -960,9 +967,10 @@ You look after this pull request for its author. The changed project is your wor
 For each message, make the change it reasonably asks for, and write a reply to people (not to CI failures). If a request is
 wrong or out of scope, say so politely and explain why instead. Replies are short, plain and first person as the author.
 Never claim something you didn't do, and never deny or dodge a question about AI help: say {t.get('ai', 'Claude')} was used.
-You can run commands with the run tool. The full test suite is run again after you finish, and replies are only sent if it
+You can run commands with the run tool, and remove a file with delete_file. The full test suite is run again after you finish, and replies are only sent if it
 passes, so don't mention running or not running tests. commit_message: one short imperative line about the code change, public, or empty.
-note_to_owner: private, one short Hinglish sentence on anything the author must check, or empty.
+note_to_owner: private, one short Hinglish sentence, only if the author must check or decide something before this goes out,
+otherwise empty.
 before and after: private, one short plain Hinglish sentence each on how behaviour changes. Empty if no code changed.
 samjhao: private, at most 3 short Hinglish lines on what you changed and why. Replies and commit_message are in English.
 {todo}
@@ -1010,9 +1018,51 @@ MESSAGES: {json.dumps(inbox)}"""
     if sha != checkpoint:
         lines += (["Main branch ke saath conflict theek kiya."] if merging else []) + [f"Pehle: {r['before']}", f"Ab: {r['after']}",
                   f"Tests paas, {'. '.join(notes)}. Code: /code {t['id']}"]
+    if sha == checkpoint:
+        lines.append("⚠️ Code mein kuch nahi badla. Jawab kisi badlav ka daawa kare to mat bhejo.")
     if r["note_to_owner"]:
         lines.append(f"Dhyan do: {r['note_to_owner']}")
-    offer(c, t["id"], "reply", "\n".join(lines), sha=sha, replies=replies)
+    auto = kv(c, "auto") == "1"
+    if auto:
+        why = hold(c, t, inbox, replies, checkpoint, sha, r["note_to_owner"])
+        if why:
+            auto = False
+            lines.append(f"Khud nahi bheja: {why}")
+        else:
+            t["auto_sent"] = t.get("auto_sent", 0) + 1
+            save(c, t)
+    offer(c, t["id"], "reply", "\n".join(lines), auto=auto, sha=sha, replies=replies)
+
+
+def hold(c, t, inbox, replies, checkpoint, sha, note):
+    """Why this reply needs your tap although /auto is on. Empty: it may go by itself."""
+    if any(m["type"] == "conflict" for m in inbox):
+        return "merge conflict tha"
+    if any(m["id"] in t.get("warned", []) for m in inbox):
+        return "comment naazuk hai"
+    if any(m["type"] != "ci" and m["who"].rsplit("(", 1)[-1].rstrip(")") not in TRUSTED for m in inbox):
+        return "comment karne wala project ka nahi hai"
+    if note:
+        return "AI chahta hai ki aap dekhein"
+    if t.get("auto_sent", 0) >= AUTO_ROUNDS:
+        return f"is PR par {AUTO_ROUNDS} baar khud bhej chuka hoon"
+    d = ""
+    if sha != checkpoint:
+        files = lambda a, b: set(tgit(t, "diff", "--name-only", "--no-renames", a, b).split("\n")) - {""}
+        if not files(checkpoint, sha) <= files("refs/pilot/base", checkpoint):
+            return "PR ke bahar ki files badli hain"
+        if weakened(t, "refs/pilot/base"):
+            return "project ke tests kamzor hue hain"
+        d = tgit(t, "diff", "--no-ext-diff", "--no-textconv", checkpoint, sha)
+        if len(d) > 30000:
+            return "badlav bada hai"
+    judge = ai(c, "review", t["repo"], f"""
+A pull request got messages. Another model changed the code and wrote the replies below. If you say ok, both are published
+under the author's name before the author sees them. ok only if every change is what a message reasonably asks for and
+nothing more, every reply is true and matches the diff, the replies are short and polite, and there is nothing the author
+should decide. If in doubt, not ok. why: one short Hinglish sentence.
+DATA: {json.dumps({"messages": inbox, "replies": replies, "diff": d})}""", obj(ok=B, why=S), paths(t)[1], avoid=models.LAST)
+    return "" if judge["ok"] is True else f"doosre model ko shak hai: {judge['why']}"
 
 
 # ---------- doing approved things ----------
