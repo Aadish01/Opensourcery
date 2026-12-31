@@ -169,6 +169,7 @@ def main(real=False):
     def step(want):
         kv(c, "watched", "0")
         pilot.serve(c)
+        pilot.work("think")
         pilot.work()
         s = c.execute("SELECT state FROM tasks").fetchone()["state"]
         assert s == want, f"expected {want}, got {s}. Last message:\n{w.sent[-1][0]}"
@@ -247,6 +248,10 @@ def main(real=False):
         n = len(w.sent); step("queued"); assert len(w.sent) == n, "it says so once"
         assert not float(kv(c, "paused_until") or 0) and "Naya kaam" in core.overview(c), "only new work waits"
         kv(c, "paused_new", "0"); read(20)
+        INTERRUPT[:] = [("code", RuntimeError("code step failed: Connection error"))]
+        step("code"); s = json.loads(c.execute("SELECT data FROM tasks").fetchone()["data"])["step"]
+        assert (s["fails"], s["phase"]) == (0, "build") and core.later(c, "task 1"), "no internet is not a failed try"
+        kv(c, "later:task 1", "[0, 0]")
         INTERRUPT[:] = [("code", Killed()), ("review", core.Paused("limit", time.time() + 3600)), ("review", Killed())]
         try:
             step("code")
@@ -261,6 +266,15 @@ def main(real=False):
         except Killed:
             pass
         assert not INTERRUPT
+        # The internet drops: no failed try, no tap needed, it goes on by itself.
+        n, INTERRUPT[:] = len(w.sent), [("review", RuntimeError("review step failed: Connection error"))]
+        step("code"); assert not INTERRUPT and len(w.sent) == n and "khud phir try" in core.overview(c), w.sent[n:]
+        step("code"); assert len(w.sent) == n, "it waits a little first"
+        kv(c, "later:task 1", json.dumps([1, 0]))
+        # A maintainer's comment on another PR comes in: this task steps aside at its next step and loses nothing.
+        real_wait, answers = tasks.comments_wait, iter([False, True])
+        tasks.comments_wait = lambda c: next(answers)
+        step("code"); tasks.comments_wait = real_wait
     step("await_pr"); assert len(w.writes) == posted
     assert not w.files and "diff --git" not in str(w.sent) and "+++" not in str(w.sent), "no code in Telegram unless asked"
     ready = next(m for m, k in reversed(w.sent) if any(b["text"] == "PR kholo" for b in k))
@@ -314,15 +328,16 @@ def main(real=False):
     # /auto: a reply goes by itself only when nothing about it needs you.
     go("/auto on")
     def comment(i, who, role):
-        w.talk.append({"id": i, "user": {"login": who, "type": "User"}, "body": "Why this message?", "author_association": role})
+        w.talk.append({"id": i, "user": {"login": who, "type": "User"}, "body": "Does average() still return the same result as before for a list that is not empty?", "author_association": role})
         n = len(w.writes)
         step("await_reply")
         assert len(w.writes) == n
         kv(c, "watched", "0"); pilot.serve(c)
         return len(w.writes) - n
-    assert comment(602, "boss", "OWNER") == 0 and "Khud nahi bheja: AI chahta hai" in w.sent[-1][0], "the writer asked you to look"
-    assert "Code mein kuch nahi badla" in w.sent[-1][0], "a reply without a change says so on its card"
-    go(tap=button("Ignore")); step("live")
+    if not real:
+        assert comment(602, "boss", "OWNER") == 0 and "Khud nahi bheja: AI chahta hai" in w.sent[-1][0], "the writer asked you to look"
+        assert "Code mein kuch nahi badla" in w.sent[-1][0], "a reply without a change says so on its card"
+        go(tap=button("Ignore")); step("live")
     NOTE[0] = ""
     assert comment(603, "passerby", "NONE") == 0 and "project ka nahi" in w.sent[-1][0], "a stranger's comment waits for you"
     go(tap=button("Ignore")); step("live")
@@ -377,6 +392,7 @@ def main(real=False):
     go("/resume"); step("merged"); assert "PR merge hue: 1 / 1" in tasks.score(c) and "fix rounds: %s" % ("1.0" if real else "2.0") in tasks.score(c); assert not tasks.paths({"id": 1})[0].parent.exists()
 
     # Learning: only lessons tied to a real event, only after a tap.
+    core.LANE = "work"
     tasks.retro(c)
     assert not c.execute("SELECT 1 FROM lessons").fetchone()
     if not real:
@@ -425,10 +441,18 @@ def main(real=False):
     assert "✅ Code\n🔄 Tests" in seen and "⬜ Review" in seen and "Abhi: Tests (2 min se)" in seen, seen
     c.execute("INSERT INTO ideas(id,repo,body,hash,status) VALUES(54,'acme/seen',?,'x','approved')", (body,))
     c.execute("INSERT INTO tasks(id,idea,repo,state,data) VALUES(54,54,'acme/seen','queued','{}')")
-    assert "pehle wala PR" in core.overview(c), "waiting work says what it waits for"
+    assert "abhi wala kaam khatam" in core.overview(c), "waiting work says what it waits for"
+    c.execute("INSERT INTO ideas(id,repo,body,hash,status) VALUES(55,'acme/seen',?,'x','approved'),(56,'acme/seen',?,'x','approved')", (body, body))
+    c.execute("INSERT INTO tasks(id,idea,repo,state,data) VALUES(55,55,'acme/seen','live','{}')")
+    assert not tasks.busy(c, "acme/seen"), "an open PR doesn't hold up the next idea"
+    c.execute("INSERT INTO tasks(id,idea,repo,state,data) VALUES(56,56,'acme/seen','await_pr','{}')")
+    assert tasks.busy(c, "acme/seen") and "3 PR pehle se" in core.overview(c), "three do"
+    core.kv(c, "now_think", json.dumps(["Ideas dhundh raha hoon - acme/other", time.time()]))
+    assert "Abhi: Tests (2" in core.overview(c) and "Abhi: Ideas dhundh raha hoon - acme/other" in core.overview(c), "both workers are shown"
+    core.kv(c, "now_think", "[]")
     core.kv(c, "stopped", "1"); assert "RUKA HUA" in core.overview(c).splitlines()[0]
     core.kv(c, "stopped", "0"); core.kv(c, "now", "[]")
-    c.execute("DELETE FROM tasks WHERE id IN (53,54)"); c.execute("DELETE FROM ideas WHERE id IN (53,54)"); c.execute("DELETE FROM repos WHERE name='acme/seen'"); c.commit()
+    c.execute("DELETE FROM tasks WHERE id BETWEEN 53 AND 56"); c.execute("DELETE FROM ideas WHERE id BETWEEN 53 AND 56"); c.execute("DELETE FROM repos WHERE name='acme/seen'"); c.commit()
     go("/add acme/gone"); assert "acme/gone" in pilot.status(c)
     c.execute("UPDATE repos SET want_run=0"); go("/run acme/Gone")
     assert [r["name"] for r in c.execute("SELECT name FROM repos WHERE want_run=1")] == ["acme/gone"], "/run with a name runs only that repo"
@@ -635,11 +659,15 @@ def phone(c, w):
     assert t["stale"] and len(offered()) == 1
     c.execute("INSERT INTO tasks(id,idea,repo,state,data) VALUES(77,770,?,'live',?)", (REPO, json.dumps(t)))
     c.execute("UPDATE tasks SET state='closed' WHERE id!=77")
+    real, tasks.SLOTS = tasks.SLOTS, 1
     assert not tasks.busy(c, REPO), "a PR nobody answered for 30 days doesn't block its repo"
+    tasks.SLOTS = real
     tasks.silence(c, t, {"mergeable": True}, [{"id": "talk-1"}])
     assert not t.get("stale") and not offered(), "an answer brings it back"
     c.execute("UPDATE tasks SET data=? WHERE id=77", (json.dumps(t),))
+    real, tasks.SLOTS = tasks.SLOTS, 1
     assert tasks.busy(c, REPO)
+    tasks.SLOTS = real
     first = tasks.silence(c, t, {"mergeable": False}, [])
     assert first[0]["type"] == "conflict" and tasks.silence(c, t, {"mergeable": False}, []) == [], "each conflict once"
     # A retry uses up its button, one repo that can't be read doesn't hide the others, and a card outlives a network drop.
@@ -673,7 +701,71 @@ def phone(c, w):
     assert len(w.sent) == n
     pilot.run_actions(c); assert any("lost card" in m for m, _ in w.sent[n:])
     n = len(w.sent); pilot.run_actions(c); assert len(w.sent) == n, "and only once"
+    stuck(c, w)
     c.execute("DELETE FROM tasks WHERE id IN (77,78)"); c.execute("DELETE FROM ideas WHERE id IN (770,780)"); c.commit()
+
+
+def stuck(c, w):
+    """Nothing may wait for something that will never come."""
+    state = lambda i: c.execute("SELECT state FROM tasks WHERE id=?", (i,)).fetchone()["state"]
+    c.execute("UPDATE tasks SET state='await_ask' WHERE id=77"); c.execute("UPDATE tasks SET state='await_reply' WHERE id=78"); c.commit()
+    aid = c.execute("INSERT INTO actions(task,kind,body,hash,text) VALUES(78,'reply','{}','x','x')").lastrowid; c.commit()
+    tasks.nobodys_turn(c, ("await_ask",)); tasks.nobodys_turn(c, ("await_pr", "await_reply"))
+    assert (state(77), state(78)) == ("ask", "await_reply"), "a task whose card was lost does its last step again, others wait for you"
+    c.execute("UPDATE actions SET status='replaced' WHERE id=?", (aid,))
+
+    c.execute("UPDATE tasks SET state='respond' WHERE id=78"); c.commit()
+    assert tasks.comments_wait(c)
+    assert core.put_off(c, "task 78") and not tasks.comments_wait(c), "a reply that waits for the internet doesn't hold up the rest"
+    assert [core.put_off(c, "x") for _ in range(7)] == [True] * 6 + [False] and not core.later(c, "x"), "after two hours it is your turn"
+
+    real, opened = core.subprocess, []
+    core.subprocess = type("fake", (), {"run": staticmethod(lambda a, **k: opened.append(a)), "CalledProcessError": real.CalledProcessError, "TimeoutExpired": real.TimeoutExpired})
+    try:
+        for e, want in ((RuntimeError("Docker isn't running"), True), (RuntimeError("GitHub repos/a/b: error connecting to api.github.com"), True),
+                        (real.CalledProcessError(128, "git", stderr="fatal: Could not resolve host: github.com"), True), (real.TimeoutExpired("gh", 60), True),
+                        (RuntimeError("the tests still fail after the follow-up change:\nconnection refused"), False), (RuntimeError("GitHub repos/a/b: HTTP 404"), False),
+                        (real.CalledProcessError(1, "git", stderr=None), False)):
+            assert core.temporary(e) is want, e
+    finally:
+        core.subprocess = real
+    assert opened == [["open", "-g", "-a", "Docker"]], "Docker is started when work needs it"
+
+    # A question nobody answered comes back to you after a week, once.
+    t = {**json.loads(c.execute("SELECT data FROM tasks WHERE id=77").fetchone()["data"]), "issue": 7, "seen": [x["id"] for x in w.issue], "asked": time.time() - 8 * 86400}
+    t.pop("pr", None)
+    c.execute("UPDATE tasks SET state='waiting', data=? WHERE id=77", (json.dumps(t),)); c.commit()
+    for _ in range(2):
+        tasks.look(c, tasks.load(c, 77), "me")
+    assert "7 din se" in w.sent[-1][0] and c.execute("SELECT count(*) n FROM actions WHERE task=77 AND kind='start'").fetchone()["n"] == 1
+
+    # A search that was cut off starts again, one that met a dead internet waits, and one that failed always says so.
+    c.execute("DELETE FROM tasks WHERE id IN (77,78)"); c.execute("UPDATE repos SET want_run=0")
+    c.execute("UPDATE ideas SET status='removed' WHERE id NOT IN (SELECT idea FROM tasks)"); c.commit()
+    kv(c, "searching", REPO)
+    keep, answers = ideas.propose, [RuntimeError("GitHub x: error connecting to api.github.com"), RuntimeError("odd"), RuntimeError("odd")]
+    def propose(c, name):
+        raise answers.pop(0)
+    ideas.propose = propose
+    wants = lambda: c.execute("SELECT want_run FROM repos WHERE name=?", (REPO,)).fetchone()["want_run"]
+    try:
+        n = len(w.sent); pilot.work("think"); assert wants() == 1 and core.later(c, "ideas " + REPO) and not kv(c, "searching") and len(w.sent) == n
+        pilot.work("think"); assert len(answers) == 2, "not before its time"
+        for _ in range(2):
+            kv(c, "later:ideas " + REPO, "[1, 0]"); c.execute("UPDATE repos SET want_run=1 WHERE name=?", (REPO,)); c.commit()
+            n = len(w.sent); pilot.work("think"); assert wants() == 0 and "odd" in w.sent[-1][0] and len(w.sent) == n + 1
+    finally:
+        ideas.propose = keep
+    c.execute("UPDATE ideas SET status='approved' WHERE id=770"); c.commit()
+    made = lambda: c.execute("SELECT id FROM tasks WHERE idea=770").fetchall()
+    real, tasks.advance = tasks.advance, lambda *a: None
+    pilot.work("think"); tasks.advance = real
+    assert len(made()) == 1, "an approved idea always becomes work"
+
+    step = json.dumps(["Tests - a/b", 1])
+    assert not pilot.hung("work", step)
+    pilot.STEPS["work"] = (step, time.monotonic() - pilot.HUNG - 1)
+    assert pilot.hung("work", step) and not pilot.hung("work", "[]") and not pilot.hung("work", json.dumps(["Review - a/b", 2]))
 
 
 def box():
