@@ -167,3 +167,7 @@ the database for each of the last 7 days in `data/backups/`.
 ## License
 
 [MIT](LICENSE)
+
+## Contributing
+
+Contributions are welcome. Please read the [contribution guidelines](CONTRIBUTING.md) before opening an issue or a pull request.
