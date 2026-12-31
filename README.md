@@ -74,7 +74,7 @@ for your tap. You get a message saying what went out.
 - It reads each project's AI rules and skips projects that ban AI contributions. It never adds co-author lines.
 - It runs other people's code, inside Docker containers without your passwords or folders.
 - It uses your own AI subscriptions and their limits.
-- It is young. Several paths, such as fixing a merge conflict, have only run against fakes.
+- It is young. Several paths, such as the reminder after 14 days, have only run against fakes.
 
 ## In Telegram
 
@@ -84,14 +84,22 @@ for your tap. You get a message saying what went out.
 | `/ideas` | Waiting ideas, or look for new ones |
 | `/repos` | Your repos: new ideas, or remove one |
 | `/roko`, `/chalu` | Stop everything, start again |
-| `/auto on`, `/auto off` | Answer PR comments without a tap (off by default) |
+| `/auto` | Switch: answer PR comments without a tap (off by default) |
 
 To add a repo, send its GitHub link. Everything else is a button. The bot writes Hinglish on your phone and English on
 GitHub. It makes a sound only when you are needed, and none from 23:00 to 08:00 unless something is urgent.
 
 Each contribution has one card that updates itself. A card that needs you has "Samjhao", which explains the change in
 3 lines. A PR nobody answers gets you a reminder to send after 14 days, and stops blocking its repo after 30. A conflict
-with the main branch is solved by merging and tested again, never by a force-push.
+with the main branch is solved by merging and tested again, never by a force-push. Commits a maintainer adds to your branch
+are kept: the next change is built on top of them. Remarks from review bots on a line of code are looked at too, and those
+answers always wait for your tap.
+
+If a project wants the PR description from a person, "Description likho" takes your words exactly as you send them. When a
+maintainer asks something on an issue, "Jawab likho" turns what you say, in any language, into a comment you see before it is
+posted.
+
+At 60% of your AI limit no new work starts, but open PRs are still answered. At 80% everything waits for the reset.
 
 Older commands still work: `/code N`, `/score`, `/log`, `/limits 60 80`, `/note owner/repo text`,
 `/discord owner/repo channel_id`.
