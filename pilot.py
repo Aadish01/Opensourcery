@@ -8,7 +8,7 @@ pilot.py test       self-test, no network and no AI
 pilot.py install    run the guard every minute with launchd, which keeps the listener running
 pilot.py uninstall  stop both
 """
-import difflib, fcntl, json, os, re, signal, sqlite3, subprocess, sys, time, traceback
+import difflib, fcntl, json, os, re, shutil, signal, sqlite3, subprocess, sys, time, traceback
 from pathlib import Path
 
 from core import *
@@ -524,6 +524,11 @@ def one_round(c, wait=0):
 
 def install():
     import plistlib
+    need = [("the bot token (Keychain item oss-pilot-telegram)", core.secret("oss-pilot-telegram")),
+            ("your Telegram ID (Keychain item oss-pilot-owner)", core.OWNER_ID)] + [(x, shutil.which(x)) for x in ("docker", "gh", "claude")]
+    missing = [what for what, there in need if not there]
+    if missing:
+        sys.exit("Not installed, see the README. Missing: " + ", ".join(missing))
     core.DATA.mkdir(mode=0o700, exist_ok=True)
     PLIST.parent.mkdir(exist_ok=True)
     PLIST.write_bytes(plistlib.dumps({
